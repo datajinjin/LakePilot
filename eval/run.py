@@ -74,7 +74,8 @@ def run(agent: Agent, backend: Backend, policy: Policy) -> dict:
         records.append({**asdict(g), "question": q["question"], "answer": answer.text, "sql": answer.sql,
                         "elapsed_ms": round(elapsed_ms, 1), "meta": answer.meta})
     summary = {**summarize(grades), **cost_summary(records)}
-    return {"agent": agent.name, "as_of": dataset.as_of(), "summary": summary, "records": records}
+    return {"agent": agent.name, "eval_version": dataset.version(), "as_of": dataset.as_of(),
+            "summary": summary, "records": records}
 
 
 def main() -> None:
