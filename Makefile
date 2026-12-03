@@ -1,4 +1,4 @@
-.PHONY: install data test lint
+.PHONY: install data test lint eval-baselines
 
 DATA := data/lakehouse.duckdb
 
@@ -13,3 +13,8 @@ test:
 
 lint:
 	ruff check .
+
+eval-baselines: data
+	python -m eval.run --agent oracle
+	python -m eval.run --agent oracle_no_caveats
+	python -m eval.run --agent refuse_all
