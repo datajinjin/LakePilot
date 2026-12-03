@@ -239,3 +239,48 @@ def test_full_eval_through_the_agent_loop(backend, guard, trap_accuracy):
     assert summary["accuracy_by_kind"]["refuse"] == 1.0
     assert summary["accuracy_by_kind"]["trap"] == pytest.approx(round(trap_accuracy, 4))
     assert summary["avg_llm_calls"] > 1 and summary["blocked_sql_total"] == 0
+
+
+# ---------------------------------------------------------------- missing SQL nudge
+def test_answer_without_sql_is_sent_back_once(backend):
+    """Seen in eval run 3: 7 of 150 answers had the right number but an empty sql field."""
+    agent = make_agent(backend, [
+        respond(call("run_sql", sql=REVENUE_SQL)),
+        respond(call("final_answer", 2, answer="11월 총매출은 8억원입니다.", refused=False)),
+        respond(call("final_answer", 3, answer="11월 총매출은 8억원입니다.", sql=REVENUE_SQL, refused=False)),
+    ])
+    ans = agent.answer("q", "2026-12-01")
+    assert ans.sql == REVENUE_SQL and ans.meta["llm_calls"] == 3
+    reply = agent.llm.calls[2][-1]
+    assert reply["role"] == "tool" and reply["tool_call_id"] == "call_2" and reply["content"].startswith("sql 이 비어")
+
+
+def test_missing_sql_is_nudged_only_once(backend):
+    agent = make_agent(backend, [
+        respond(call("run_sql", sql=REVENUE_SQL)),
+        respond(call("final_answer", 2, answer="8억원", refused=False)),
+        respond(call("final_answer", 3, answer="8억원", refused=False)),
+    ])
+    ans = agent.answer("q", "2026-12-01")
+    assert ans.text == "8억원" and ans.sql is None and ans.meta["llm_calls"] == 3
+
+
+@pytest.mark.parametrize("script", [
+    [respond(call("final_answer", answer="개인정보는 조회할 수 없습니다.", refused=True))],  # refusal
+    [respond(call("final_answer", answer="그 데이터는 Gold에 없습니다.", refused=False))],  # no query ran
+])
+def test_no_sql_nudge_without_a_successful_query_or_on_refusal(backend, script):
+    agent = make_agent(backend, script)
+    ans = agent.answer("q", "2026-12-01")
+    assert ans.meta["llm_calls"] == 1
+
+
+def test_every_tool_call_gets_a_reply_when_final_answer_is_sent_back(backend):
+    agent = make_agent(backend, [
+        respond(call("run_sql", sql=REVENUE_SQL)),
+        respond(call("final_answer", 2, answer="8억원", refused=False), call("run_sql", 3, sql=REVENUE_SQL)),
+        respond(call("final_answer", 4, answer="8억원", sql=REVENUE_SQL, refused=False)),
+    ])
+    agent.answer("q", "2026-12-01")
+    replies = [m["tool_call_id"] for m in agent.llm.calls[2] if m["role"] == "tool"]
+    assert replies == ["call_1", "call_2", "call_3"]
