@@ -53,3 +53,7 @@ def test_answers_are_not_degenerate(backend):
 
     assert 0.05 < value("Q08") < 0.95  # repeat customer rate
     assert value("Q23") > 0  # customers whose first order is in November
+
+
+def test_version_is_recorded():
+    assert dataset.version() >= 2

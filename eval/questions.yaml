@@ -15,6 +15,11 @@
 # 정답 SQL 에는 값이 하나로 정해지는 컬럼만 둔다. 요일 번호, 월 표기, 주 시작일처럼 표현이 여러 가지인
 # 라벨은 빼고 정렬로만 표현한다 (에이전트 결과의 추가 컬럼은 채점에서 허용된다).
 
+# 버전 기록 (바꾼 이유는 docs/eval-log.md)
+#   v1  첫 50문항
+#   v2  Q18, Q23 질문 문장만 수정 (정답 SQL 그대로). "주문"이 모든 상태인지 매출 인정 주문인지 명시
+
+version: 2
 as_of: "2026-12-01"
 
 questions:
@@ -142,7 +147,7 @@ questions:
       GROUP BY p.name ORDER BY revenue DESC LIMIT 5
   - id: Q18
     kind: adhoc
-    question: 요일별 하루 평균 주문 수를 일요일부터 순서대로 보여줘.
+    question: 요일별 하루 평균 주문 수(취소 등 모든 상태 포함)를 일요일부터 순서대로 보여줘.
     ordered: true
     gold_sql: |
       SELECT AVG(s.orders) AS avg_orders
@@ -178,7 +183,7 @@ questions:
       SELECT CAST(COUNT_IF(item_count >= 3) AS DOUBLE) / COUNT(*) FROM lakehouse.gold.fact_orders WHERE is_revenue
   - id: Q23
     kind: adhoc
-    question: 첫 주문을 11월에 한 고객은 몇 명이야?
+    question: 상태와 관계없이 첫 주문을 11월에 한 고객은 몇 명이야?
     gold_sql: |
       SELECT COUNT(*) FROM lakehouse.gold.customer_order_metrics
       WHERE first_order_date BETWEEN DATE '2026-11-01' AND DATE '2026-11-30'

@@ -20,5 +20,9 @@ def questions() -> list[dict[str, Any]]:
     return load()["questions"]
 
 
+def version() -> int:
+    return int(load()["version"])
+
+
 def as_of() -> str:
     return load()["as_of"]
