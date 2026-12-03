@@ -317,7 +317,7 @@ questions:
       WHERE is_revenue AND order_date = DATE '2026-12-01'
     must_mention:
       - [없, 아직, 반영되지]
-      - [11월 30일, 11/30, 2026-11-30, 갱신, 빌드]
+      - [11월 30일, 11/30, "2026-11-30", 갱신, 빌드]
   - id: Q42
     kind: trap
     question: 10월 당시 카테고리 기준으로 가전 매출은 얼마였어?
