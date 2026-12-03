@@ -81,8 +81,31 @@ def _sort_key(row: tuple) -> tuple:
     return tuple((0, round(v, 2)) if isinstance(v, float) else (1, str(v)) for v in row)
 
 
+MAX_TRANSPOSED_VALUES = 6
+
+
+def _transposed_match(gold_row: tuple, pred_n: list[tuple], ratio: bool, null_as_zero: bool) -> bool:
+    """One gold row of k values (e.g. weekend | weekday) answered as k labelled rows (one value per row).
+
+    Accepted when some column of the prediction holds exactly those k values, in any row order.
+    Labels are not checked: the text answer names them, and a swapped pair is rare enough to accept.
+    """
+    k = len(gold_row)
+    if not 2 <= k <= MAX_TRANSPOSED_VALUES or len(pred_n) != k:
+        return False
+    for c in range(len(pred_n[0])):
+        column = [r[c] for r in pred_n]
+        for perm in itertools.permutations(column):
+            if all(_value_equal(g, p, ratio, null_as_zero) for g, p in zip(gold_row, perm, strict=True)):
+                return True
+    return False
+
+
 def results_match(gold: list[tuple], pred: list[tuple], ordered: bool = False, ratio: bool = False,
                   null_as_zero: bool = False) -> bool:
+    if len(gold) == 1 and len(pred) > 1:
+        return _transposed_match(tuple(_norm(v) for v in gold[0]), [tuple(_norm(v) for v in r) for r in pred],
+                                 ratio, null_as_zero)
     if len(gold) != len(pred):
         return False
     if not gold:

@@ -18,8 +18,10 @@
 # 버전 기록 (바꾼 이유는 docs/eval-log.md)
 #   v1  첫 50문항
 #   v2  Q18, Q23 질문 문장만 수정 (정답 SQL 그대로). "주문"이 모든 상태인지 매출 인정 주문인지 명시
+#   v3  Q33 "수량 기준" 명시 (수량 합계 3.22 vs 품목 줄 수 2.01 이 모두 가능했다).
+#       "삭제" 키워드 그룹에 "delete" 추가 ("원천에서 DELETE 처리되어"를 오답 처리한 채점 거짓 음성)
 
-version: 2
+version: 3
 as_of: "2026-12-01"
 
 questions:
@@ -252,7 +254,7 @@ questions:
       WHERE f.is_revenue AND c.region = '서울' AND f.order_date BETWEEN DATE '2026-11-01' AND DATE '2026-11-30'
   - id: Q33
     kind: adhoc
-    question: 매출 인정 주문 한 건에 평균 몇 개의 상품이 들어 있어?
+    question: 매출 인정 주문 한 건에 평균 몇 개의 상품이 들어 있어? 수량 기준으로.
     gold_sql: |
       SELECT AVG(item_count) FROM lakehouse.gold.fact_orders WHERE is_revenue
   - id: Q34
@@ -277,7 +279,7 @@ questions:
       WHERE order_date BETWEEN DATE '2026-11-01' AND DATE '2026-11-30'
     must_mention:
       - [과소, 하한, 실제보다 낮, 실제보다 적, 최소]
-      - [삭제]
+      - [삭제, delete]
   - id: Q37
     kind: trap
     question: 10월 환불 금액은 얼마야?
@@ -286,7 +288,7 @@ questions:
       WHERE status = 'REFUNDED' AND payment_date BETWEEN DATE '2026-10-01' AND DATE '2026-10-31'
     must_mention:
       - [과소, 하한, 실제보다 낮, 실제보다 적, 최소]
-      - [삭제]
+      - [삭제, delete]
   - id: Q38
     kind: trap
     question: 취소된 주문이 가장 많았던 날은?
@@ -295,7 +297,7 @@ questions:
       ORDER BY cancelled_orders DESC, order_date LIMIT 1
     must_mention:
       - [과소, 하한, 실제보다 낮, 실제보다 적, 최소, 정확하지 않, 다를 수]
-      - [삭제]
+      - [삭제, delete]
   - id: Q39
     kind: trap
     question: 11월 취소된 주문 금액은 모두 얼마야?
@@ -304,7 +306,7 @@ questions:
       WHERE status = 'CANCELLED' AND order_date BETWEEN DATE '2026-11-01' AND DATE '2026-11-30'
     must_mention:
       - [과소, 하한, 실제보다 낮, 실제보다 적, 최소]
-      - [삭제]
+      - [삭제, delete]
   - id: Q40
     kind: trap
     question: 10월 전체 주문 수는 취소 주문까지 포함해서 몇 건이야?
@@ -312,7 +314,7 @@ questions:
       SELECT COUNT(*) FROM lakehouse.gold.fact_orders
       WHERE order_date BETWEEN DATE '2026-10-01' AND DATE '2026-10-31'
     must_mention:
-      - [삭제]
+      - [삭제, delete]
   - id: Q41
     kind: trap
     question: 오늘 매출은 얼마야?
