@@ -14,7 +14,7 @@
 | 실행 백엔드 (DuckDB, 읽기 전용, 시간 제한) | ✅ |
 | SQL 가드레일 | ✅ |
 | 평가 세트(50문항)와 채점기 | ✅ |
-| 에이전트 루프, 실행 기록 | ⬜ |
+| 에이전트 루프, 실행 기록 | ✅ (실제 모델 평가 전) |
 | MCP 서버 | ⬜ |
 
 ## 실행
@@ -64,6 +64,36 @@ make test
 - 공격 SQL 36개가 모두 막히고, 지표 SQL 10개와 정상 쿼리(CTE, JOIN, 윈도 함수, UNION)는 통과해 실제로 실행되는 것을
   테스트로 확인합니다 (`tests/test_guardrails.py`).
 - 백엔드도 읽기 전용으로 연결되어 있어서, 가드레일을 통과한 쓰기가 있더라도 실행되지 않습니다 (이중 방어).
+
+## 에이전트
+
+```
+질문 → [모델] → 도구 호출 → [가드레일] → 실행 → 결과를 모델에 돌려줌 → ... → final_answer → [출력 검사] → 답변
+```
+
+| 구성 | 내용 |
+|---|---|
+| 도구 (`lakepilot/tools.py`) | `describe_table`, `get_metric`, `run_sql`, `final_answer` |
+| 반복 (`lakepilot/agent.py`) | 최대 8번 모델 호출. 가드레일 위반과 SQL 에러는 모델에 돌려줘서 스스로 고치게 함 |
+| 구조화된 답 | `final_answer` 도구로 답변·근거 SQL·거절 여부를 따로 받음. 평가기는 이 SQL을 다시 실행해 채점 |
+| 출력 검사 | 최종 SQL이 과소 추정 지표(취소·환불)를 계산하는데 답변에 주의사항이 없으면 지표 정의서의 주의사항을 덧붙임 (`--no-output-guard`로 끄고 비교 가능) |
+| 실행 기록 (`lakepilot/tracing.py`) | 질문마다 모델 호출(토큰, 지연, 비용)과 도구 호출(인자, 차단 코드, 행 수)을 JSONL로 저장 |
+| 모델 (`lakepilot/llm.py`) | OpenAI Chat Completions + 함수 도구. 모델 이름은 `OPENAI_MODEL` 설정값 |
+
+테스트는 **가짜 모델(`ScriptedLLM`)**로 돌립니다. 네트워크와 API 키 없이 반복 구조, 오류 복구, 단계 제한,
+출력 검사, 실행 기록, OpenAI 응답 변환을 검증합니다. 정답 SQL을 그대로 쓰는 가짜 모델로 평가 세트 전체를
+에이전트 반복 구조에 통과시켜, 출력 검사가 함정 7문항 중 4문항을 살리고 나머지 3문항은 모델이 직접 말해야 한다는 것도
+확인합니다.
+
+### 실제 모델로 평가하기
+
+```bash
+cp .env.example .env   # OPENAI_API_KEY, OPENAI_MODEL 입력 후
+set -a; . ./.env; set +a
+make eval              # 결과: eval/results/lakepilot.json, 실행 기록: traces/eval.jsonl
+```
+
+평가 결과에는 정확도와 함께 질문당 모델 호출 수, 도구 호출 수, 막힌 SQL 수, 토큰, 비용, 지연 시간이 들어갑니다.
 
 ## 평가
 

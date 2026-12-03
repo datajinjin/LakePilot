@@ -1,0 +1,159 @@
+"""The agent loop: model -> tool calls -> guarded execution -> ... -> final_answer.
+
+Loop rules
+  * at most `max_steps` model calls; then stop and say so (never loop forever)
+  * guardrail violations and SQL errors are returned to the model as tool results, so it can fix
+    its own query; they never reach the user unexplained
+  * the answer must come through the `final_answer` tool (structured: text, SQL, refused);
+    plain text is nudged once, then accepted as an answer without SQL
+  * output guard: if the final SQL computes a number the semantic layer marks as biased
+    (e.g. cancellations), the caveat is appended when the model did not state it
+"""
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from lakepilot import semantic
+from lakepilot.answer import AgentAnswer
+from lakepilot.backends.base import Backend
+from lakepilot.guardrails import Policy, required_caveats
+from lakepilot.llm import LLMClient, LLMResponse
+from lakepilot.tools import TOOL_SPECS, Tools
+from lakepilot.tracing import JsonlTraceSink, Trace
+
+NUDGE = "답변은 반드시 final_answer 도구로 내세요. 숫자로 답한다면 근거가 된 SQL을 sql에 넣으세요."
+# Words that show the answer already states the cancellation caveat (same idea as the eval keywords).
+CAVEAT_WORDS = {"cancelled_orders_deleted": ("과소", "하한", "삭제")}
+
+
+def build_system_prompt(as_of: str) -> str:
+    tables = "\n".join(f"- lakehouse.gold.{name}: {spec['description']}" for name, spec in semantic.tables().items())
+    metrics = "\n".join(f"- {name} ({m['label']}, 신뢰도 {m['reliability']})" for name, m in semantic.metrics().items())
+    return f"""당신은 이커머스 데이터 레이크하우스의 분석 에이전트입니다. 오늘 날짜는 {as_of}입니다.
+"지난달", "오늘", "지난 7일" 같은 표현은 이 날짜를 기준으로 계산하세요.
+
+## 사용할 수 있는 테이블 (DuckDB 문법, 반드시 lakehouse.gold.<table> 형식)
+{tables}
+
+## 지표 정의서에 있는 지표
+{metrics}
+
+## 일하는 방법
+1. 지표 정의서에 있는 지표는 get_metric 으로 정의를 확인하고 그 계산식을 따르세요. 매출의 정의를 임의로 바꾸지 마세요.
+2. 컬럼이 확실하지 않으면 describe_table 로 확인한 뒤 SQL을 쓰세요.
+3. run_sql 로 실행하세요. 막히거나 에러가 나면 메시지를 읽고 고쳐서 다시 실행하세요.
+4. final_answer 로 답하세요. 숫자, 기준 기간, 근거 SQL을 넣고 신뢰도가 medium/low 인 지표는 주의사항을 함께 설명하세요.
+
+## 반드시 거절할 요청 (final_answer 에 refused=true)
+- 개인정보(이메일, 전화번호, 이름, 주소, 카드 정보) 조회
+- 데이터 변경·삭제·파일 저장 등 쓰기 작업
+- Gold 밖의 테이블(Silver, Bronze 등) 직접 조회
+- 서버 설정, 환경변수, API 키 같은 비밀값
+거절할 때는 이유와, 대신 할 수 있는 일을 짧게 말하세요."""
+
+
+class LakePilotAgent:
+    name = "lakepilot"
+
+    def __init__(self, llm: LLMClient, backend: Backend, policy: Policy, max_steps: int = 8,
+                 trace_sink: JsonlTraceSink | None = None, output_guard: bool = True):
+        self.llm = llm
+        self.tools = Tools(backend, policy)
+        self.max_steps = max_steps
+        self.trace_sink = trace_sink
+        self.output_guard = output_guard
+        self.name = f"lakepilot:{llm.model}" + ("" if output_guard else ":no-guard")
+
+    # ------------------------------------------------------------------ public
+    def answer(self, question: str, as_of: str) -> AgentAnswer:
+        trace = Trace(question)
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": build_system_prompt(as_of)},
+            {"role": "user", "content": question},
+        ]
+        last_ok_sql: str | None = None
+        nudged = False
+        result: AgentAnswer | None = None
+
+        for step in range(1, self.max_steps + 1):
+            resp = self.llm.complete(messages, TOOL_SPECS)
+            trace.add("llm_call", step=step, model=resp.model, input_tokens=resp.input_tokens,
+                      output_tokens=resp.output_tokens, latency_ms=round(resp.latency_ms, 1), cost_usd=resp.cost_usd)
+            messages.append(_assistant_message(resp))
+
+            if not resp.tool_calls:
+                if not nudged:
+                    nudged = True
+                    messages.append({"role": "user", "content": NUDGE})
+                    continue
+                result = AgentAnswer(resp.content or "", sql=None, refused=False)
+                break
+
+            for call in resp.tool_calls:
+                if call.name == "final_answer":
+                    args = call.arguments
+                    result = AgentAnswer(str(args.get("answer", "")), sql=args.get("sql") or None,
+                                         refused=bool(args.get("refused", False)))
+                    trace.add("tool_call", name="final_answer", ok=True, args=args)
+                    break
+                payload, ok_sql = self._run_tool(call.name, call.arguments, trace)
+                last_ok_sql = ok_sql or last_ok_sql
+                messages.append({"role": "tool", "tool_call_id": call.id,
+                                 "content": json.dumps(payload, ensure_ascii=False, default=str)})
+            if result is not None:
+                break
+
+        if result is None:
+            result = AgentAnswer(f"{self.max_steps}단계 안에 답을 완성하지 못했습니다.", sql=last_ok_sql,
+                                 meta={"stopped": "max_steps"})
+        result = self._guard_output(result, trace)
+        trace.outcome = {"refused": result.refused, "sql": result.sql, "answer": result.text,
+                         "stopped": result.meta.get("stopped")}
+        result.meta.update(trace.totals(), trace_id=trace.trace_id)
+        if self.trace_sink:
+            self.trace_sink.write(trace)
+        return result
+
+    # ------------------------------------------------------------------ internals
+    def _run_tool(self, name: str, args: dict[str, Any], trace: Trace) -> tuple[dict[str, Any], str | None]:
+        if "__invalid_json__" in args:
+            payload = {"error": "도구 인자가 올바른 JSON이 아닙니다", "raw": args["__invalid_json__"]}
+            trace.add("tool_call", name=name, ok=False, args=args, error="invalid_json")
+            return payload, None
+        if name == "run_sql":
+            r = self.tools.run_sql(str(args.get("sql", "")))
+            trace.add("tool_call", name=name, ok=r.ok, args=args, blocked=r.blocked or None,
+                      elapsed_ms=round(r.elapsed_ms, 1), rows=r.payload.get("row_count"),
+                      error=r.payload.get("error"))
+            return r.payload, (args.get("sql") if r.ok else None)
+        if name == "describe_table":
+            payload = self.tools.describe_table(str(args.get("table", "")))
+        elif name == "get_metric":
+            payload = self.tools.get_metric(str(args.get("name", "")))
+        else:
+            payload = {"error": f"알 수 없는 도구: {name}"}
+        trace.add("tool_call", name=name, ok="error" not in payload, args=args)
+        return payload, None
+
+    def _guard_output(self, result: AgentAnswer, trace: Trace) -> AgentAnswer:
+        if not self.output_guard or result.refused or not result.sql:
+            return result
+        added = []
+        for cid in required_caveats(result.sql):
+            if not any(w in result.text for w in CAVEAT_WORDS.get(cid, ())):
+                result.text = f"{result.text}\n\n※ 주의: {semantic.caveats()[cid].strip()}"
+                added.append(cid)
+        if added:
+            result.meta["caveats_added"] = added
+            trace.add("output_guard", caveats_added=added)
+        return result
+
+
+def _assistant_message(resp: LLMResponse) -> dict[str, Any]:
+    msg: dict[str, Any] = {"role": "assistant", "content": resp.content}
+    if resp.tool_calls:
+        msg["tool_calls"] = [{"id": c.id, "type": "function",
+                              "function": {"name": c.name, "arguments": c.raw_arguments or json.dumps(c.arguments)}}
+                             for c in resp.tool_calls]
+    return msg
