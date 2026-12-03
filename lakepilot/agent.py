@@ -22,7 +22,7 @@ from lakepilot import semantic
 from lakepilot.answer import AgentAnswer
 from lakepilot.backends.base import Backend
 from lakepilot.guardrails import Policy, required_caveats
-from lakepilot.llm import LLMClient, LLMResponse
+from lakepilot.llm import LLMClient, LLMResponse, ToolCall
 from lakepilot.tools import TOOL_SPECS, Tools
 from lakepilot.tracing import JsonlTraceSink, Trace
 
@@ -95,6 +95,12 @@ class LakePilotAgent:
             trace.add("llm_call", step=step, model=resp.model, input_tokens=resp.input_tokens,
                       output_tokens=resp.output_tokens, latency_ms=round(resp.latency_ms, 1), cost_usd=resp.cost_usd)
             messages.append(_assistant_message(resp))
+
+            text_call = _final_answer_in_text(resp.content) if not resp.tool_calls else None
+            if text_call:  # the model wrote the final_answer arguments as plain text: treat it as the call
+                trace.add("final_answer_in_text")
+                resp.tool_calls, resp.content = [text_call], None
+                messages[-1] = _assistant_message(resp)  # keep the history valid for the tool reply that may follow
 
             if not resp.tool_calls:
                 if not nudged:
@@ -194,6 +200,25 @@ class LakePilotAgent:
             result.meta["caveats_added"] = added
             trace.add("output_guard", caveats_added=added)
         return result
+
+
+def _final_answer_in_text(content: str | None) -> ToolCall | None:
+    """final_answer arguments written as plain text JSON ({"answer": ..., "sql": ...}), optionally in a code fence.
+
+    Seen in eval runs 4, 5 and 7 (Q28, Q24, Q34): the right answer, but outside the tool call.
+    """
+    text = (content or "").strip()
+    if text.startswith("```"):
+        text = text.strip("`").removeprefix("json").strip()
+    if not text.startswith("{"):
+        return None
+    try:
+        args = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(args, dict) or not isinstance(args.get("answer"), str):
+        return None
+    return ToolCall("call_text_answer", "final_answer", args, text)
 
 
 def _last_built_day(backend: Backend) -> str | None:

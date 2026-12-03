@@ -364,3 +364,36 @@ def test_final_check_happens_once_across_reasons(backend):
 def test_valid_final_sql_is_not_sent_back(backend):
     agent = make_agent(backend, [respond(call("final_answer", answer="8억원", sql=REVENUE_SQL, refused=False))])
     assert agent.answer("q", "2026-12-01").meta["llm_calls"] == 1
+
+
+# ---------------------------------------------------------------- final_answer written as plain text
+@pytest.mark.parametrize("content", [
+    json.dumps({"answer": "11월 총매출은 8억원입니다.", "sql": REVENUE_SQL, "refused": False}, ensure_ascii=False),
+    "```json\n" + json.dumps({"refused": False, "answer": "11월 총매출은 8억원입니다.", "sql": REVENUE_SQL}) + "\n```",
+])
+def test_final_answer_json_in_plain_text_is_accepted(backend, content):
+    agent = make_agent(backend, [respond(call("run_sql", sql=REVENUE_SQL)), respond(content=content)])
+    ans = agent.answer("q", "2026-12-01")
+    assert ans.text == "11월 총매출은 8억원입니다." and ans.sql == REVENUE_SQL
+    assert ans.meta["llm_calls"] == 2  # no nudge needed
+
+
+def test_text_final_answer_still_goes_through_the_final_check(backend):
+    content = json.dumps({"answer": "8억원", "refused": False})  # no sql although a query ran
+    agent = make_agent(backend, [
+        respond(call("run_sql", sql=REVENUE_SQL)),
+        respond(content=content),
+        respond(call("final_answer", 3, answer="8억원", sql=REVENUE_SQL, refused=False)),
+    ])
+    ans = agent.answer("q", "2026-12-01")
+    assert ans.sql == REVENUE_SQL
+    history = agent.llm.calls[2]
+    assert history[-2]["tool_calls"][0]["id"] == "call_text_answer"  # rewritten as a tool call
+    assert history[-1] == {"role": "tool", "tool_call_id": "call_text_answer", "content": history[-1]["content"]}
+
+
+@pytest.mark.parametrize("content", ["8억원입니다", "{not json", '{"sql": "SELECT 1"}', "[1, 2]"])
+def test_other_plain_text_is_still_nudged(backend, content):
+    agent = make_agent(backend, [respond(content=content), respond(content="8억원")])
+    agent.answer("q", "2026-12-01")
+    assert agent.llm.calls[1][-1]["content"].startswith("방금 쓴 답변을")
