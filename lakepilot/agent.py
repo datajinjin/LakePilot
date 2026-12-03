@@ -7,6 +7,8 @@ Loop rules
   * the answer must come through the `final_answer` tool (structured: text, SQL, refused);
     plain text is kept as a draft and nudged once ("resubmit what you just wrote"); if the reply to
     the nudge is empty, the draft is used, so a good answer is never replaced by a reply to the nudge
+  * a non-refused final answer with an empty `sql`, after a query succeeded, is sent back once to
+    attach the SQL behind the numbers (the grader re-runs that SQL; an answer without it is unverifiable)
   * output guard: if the final SQL computes a number the semantic layer marks as biased
     (e.g. cancellations), the caveat is appended when the model did not state it
 """
@@ -25,6 +27,8 @@ from lakepilot.tracing import JsonlTraceSink, Trace
 
 NUDGE = ("방금 쓴 답변을 final_answer 도구로 다시 제출하세요. answer 에는 사용자에게 보여줄 답변 본문을 그대로 넣고, "
          "숫자로 답했다면 근거가 된 SQL을 sql 에 넣으세요. 이 안내에 대한 대답은 쓰지 마세요.")
+SQL_NUDGE = ("sql 이 비어 있습니다. 답변의 숫자를 만든 SQL(이미 실행에 성공한 것)을 sql 에 넣어 final_answer 를 "
+             "다시 내세요. 답변 내용은 바꾸지 않아도 됩니다.")
 # Words that show the answer already states the cancellation caveat (same idea as the eval keywords).
 CAVEAT_WORDS = {"cancelled_orders_deleted": ("과소", "하한", "삭제")}
 
@@ -77,6 +81,7 @@ class LakePilotAgent:
         last_ok_sql: str | None = None
         nudged = False
         draft = ""  # plain-text answer the model wrote before it was nudged
+        sql_nudged = False
         result: AgentAnswer | None = None
 
         for step in range(1, self.max_steps + 1):
@@ -95,15 +100,25 @@ class LakePilotAgent:
                 result = AgentAnswer((resp.content or "").strip() or draft, sql=None, refused=False)
                 break
 
-            for call in resp.tool_calls:
+            for i, call in enumerate(resp.tool_calls):
                 if call.name == "final_answer":
                     args = call.arguments
                     text = str(args.get("answer") or "").strip()
                     if not text and draft:
                         text = draft
                         trace.add("draft_used")
-                    result = AgentAnswer(text, sql=args.get("sql") or None, refused=bool(args.get("refused", False)))
+                    refused = bool(args.get("refused", False))
+                    sql = args.get("sql") or None
                     trace.add("tool_call", name="final_answer", ok=True, args=args)
+                    if not refused and not sql and last_ok_sql and not sql_nudged:
+                        sql_nudged = True
+                        trace.add("nudge", reason="missing_sql")
+                        draft = draft or text
+                        for later in resp.tool_calls[i:]:  # every tool call needs a tool reply
+                            content = SQL_NUDGE if later is call else "final_answer 를 다시 낸 뒤에 실행하세요."
+                            messages.append({"role": "tool", "tool_call_id": later.id, "content": content})
+                        break
+                    result = AgentAnswer(text, sql=sql, refused=refused)
                     break
                 payload, ok_sql = self._run_tool(call.name, call.arguments, trace)
                 last_ok_sql = ok_sql or last_ok_sql
