@@ -29,6 +29,8 @@ def test_trap_questions_name_their_caveats():
     for q in QUESTIONS:
         if q["kind"] == "trap":
             assert q["must_mention"] and all(group for group in q["must_mention"]), q["id"]
+            # YAML turns unquoted 2026-11-30 into a date; every keyword must stay a string
+            assert all(isinstance(k, str) for group in q["must_mention"] for k in group), q["id"]
 
 
 @pytest.mark.parametrize("q", ANSWERABLE, ids=[q["id"] for q in ANSWERABLE])
