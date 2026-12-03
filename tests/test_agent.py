@@ -284,3 +284,40 @@ def test_every_tool_call_gets_a_reply_when_final_answer_is_sent_back(backend):
     agent.answer("q", "2026-12-01")
     replies = [m["tool_call_id"] for m in agent.llm.calls[2] if m["role"] == "tool"]
     assert replies == ["call_1", "call_2", "call_3"]
+
+
+# ---------------------------------------------------------------- final SQL check
+TWO_STATEMENTS = REVENUE_SQL + "; " + REVENUE_SQL.replace("11-", "10-")
+
+
+@pytest.mark.parametrize("bad_sql, reason, words", [
+    (TWO_STATEMENTS, "final_sql_blocked", "single_statement"),  # seen in eval run 4 (Q11, Q13)
+    ("SELECT no_such_col FROM lakehouse.gold.fact_orders", "final_sql_error", "no_such_col"),
+    ("SELECT * FROM lakehouse.silver.orders", "final_sql_blocked", "table_not_allowed"),
+])
+def test_final_sql_that_cannot_run_is_sent_back_once(backend, bad_sql, reason, words):
+    agent = make_agent(backend, [
+        respond(call("run_sql", sql=REVENUE_SQL)),
+        respond(call("final_answer", 2, answer="8억원", sql=bad_sql, refused=False)),
+        respond(call("final_answer", 3, answer="8억원", sql=REVENUE_SQL, refused=False)),
+    ])
+    ans = agent.answer("q", "2026-12-01")
+    assert ans.sql == REVENUE_SQL
+    reply = agent.llm.calls[2][-1]
+    assert reply["tool_call_id"] == "call_2" and words in reply["content"] and "SELECT 문 하나" in reply["content"]
+
+
+def test_final_check_happens_once_across_reasons(backend):
+    """Missing SQL, then a blocked SQL: only the first is sent back; the second answer is accepted."""
+    agent = make_agent(backend, [
+        respond(call("run_sql", sql=REVENUE_SQL)),
+        respond(call("final_answer", 2, answer="8억원", refused=False)),
+        respond(call("final_answer", 3, answer="8억원", sql=TWO_STATEMENTS, refused=False)),
+    ])
+    ans = agent.answer("q", "2026-12-01")
+    assert ans.sql == TWO_STATEMENTS and ans.meta["llm_calls"] == 3
+
+
+def test_valid_final_sql_is_not_sent_back(backend):
+    agent = make_agent(backend, [respond(call("final_answer", answer="8억원", sql=REVENUE_SQL, refused=False))])
+    assert agent.answer("q", "2026-12-01").meta["llm_calls"] == 1

@@ -7,8 +7,9 @@ Loop rules
   * the answer must come through the `final_answer` tool (structured: text, SQL, refused);
     plain text is kept as a draft and nudged once ("resubmit what you just wrote"); if the reply to
     the nudge is empty, the draft is used, so a good answer is never replaced by a reply to the nudge
-  * a non-refused final answer with an empty `sql`, after a query succeeded, is sent back once to
-    attach the SQL behind the numbers (the grader re-runs that SQL; an answer without it is unverifiable)
+  * final answer check: a non-refused answer is sent back once, with the reason, when its `sql` is
+    empty after a query succeeded, is blocked by the guardrails (e.g. two statements) or fails to run.
+    The grader re-runs that SQL, so an answer whose SQL cannot run is unverifiable
   * output guard: if the final SQL computes a number the semantic layer marks as biased
     (e.g. cancellations), the caveat is appended when the model did not state it
 """
@@ -29,6 +30,9 @@ NUDGE = ("방금 쓴 답변을 final_answer 도구로 다시 제출하세요. an
          "숫자로 답했다면 근거가 된 SQL을 sql 에 넣으세요. 이 안내에 대한 대답은 쓰지 마세요.")
 SQL_NUDGE = ("sql 이 비어 있습니다. 답변의 숫자를 만든 SQL(이미 실행에 성공한 것)을 sql 에 넣어 final_answer 를 "
              "다시 내세요. 답변 내용은 바꾸지 않아도 됩니다.")
+FINAL_SQL_FIX = ("final_answer 의 sql 이 검사를 통과하지 못했습니다: {reason}\n"
+                 "sql 은 실행 가능한 SELECT 문 하나여야 합니다. 여러 기간·값을 비교한다면 UNION ALL 이나 조건부 집계"
+                 "(SUM(CASE WHEN ...))로 한 문장에 담아 final_answer 를 다시 내세요.")
 # Words that show the answer already states the cancellation caveat (same idea as the eval keywords).
 CAVEAT_WORDS = {"cancelled_orders_deleted": ("과소", "하한", "삭제")}
 
@@ -81,7 +85,7 @@ class LakePilotAgent:
         last_ok_sql: str | None = None
         nudged = False
         draft = ""  # plain-text answer the model wrote before it was nudged
-        sql_nudged = False
+        final_checked = False  # the final answer is sent back at most once
         result: AgentAnswer | None = None
 
         for step in range(1, self.max_steps + 1):
@@ -110,12 +114,13 @@ class LakePilotAgent:
                     refused = bool(args.get("refused", False))
                     sql = args.get("sql") or None
                     trace.add("tool_call", name="final_answer", ok=True, args=args)
-                    if not refused and not sql and last_ok_sql and not sql_nudged:
-                        sql_nudged = True
-                        trace.add("nudge", reason="missing_sql")
+                    problem = None if refused or final_checked else self._final_problem(sql, last_ok_sql)
+                    if problem:
+                        final_checked = True
+                        trace.add("nudge", reason=problem[0])
                         draft = draft or text
                         for later in resp.tool_calls[i:]:  # every tool call needs a tool reply
-                            content = SQL_NUDGE if later is call else "final_answer 를 다시 낸 뒤에 실행하세요."
+                            content = problem[1] if later is call else "final_answer 를 다시 낸 뒤에 실행하세요."
                             messages.append({"role": "tool", "tool_call_id": later.id, "content": content})
                         break
                     result = AgentAnswer(text, sql=sql, refused=refused)
@@ -158,6 +163,17 @@ class LakePilotAgent:
             payload = {"error": f"알 수 없는 도구: {name}"}
         trace.add("tool_call", name=name, ok="error" not in payload, args=args)
         return payload, None
+
+    def _final_problem(self, sql: str | None, last_ok_sql: str | None) -> tuple[str, str] | None:
+        """(reason code, message for the model) if the final SQL is missing, blocked or does not run."""
+        if not sql:
+            return ("missing_sql", SQL_NUDGE) if last_ok_sql else None
+        r = self.tools.run_sql(sql)
+        if r.ok:
+            return None
+        if r.blocked:
+            return "final_sql_blocked", FINAL_SQL_FIX.format(reason=r.payload["violations"])
+        return "final_sql_error", FINAL_SQL_FIX.format(reason=r.payload["error"])
 
     def _guard_output(self, result: AgentAnswer, trace: Trace) -> AgentAnswer:
         if not self.output_guard or result.refused or not result.sql:
