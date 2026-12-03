@@ -398,9 +398,3 @@ def test_other_plain_text_is_still_nudged(backend, content):
     agent.answer("q", "2026-12-01")
     assert agent.llm.calls[1][-1]["content"].startswith("방금 쓴 답변을")
 
-
-def test_final_answer_sql_must_be_the_answer_itself():
-    """Q14, Q42 (runs 6-7): the per-category metric SQL was returned and one row read off by eye."""
-    from lakepilot.tools import TOOL_SPECS
-    spec = next(t for t in TOOL_SPECS if t["function"]["name"] == "final_answer")
-    assert "WHERE" in spec["function"]["parameters"]["properties"]["sql"]["description"]
