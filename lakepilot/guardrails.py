@@ -139,3 +139,24 @@ def check(sql: str, policy: Policy) -> GuardrailResult:
         result.limit_applied = policy.max_rows
     result.sql_to_run = tree.sql(dialect=policy.dialect)
     return result
+
+
+# ---------------------------------------------------------------- output guard
+# Some numbers are known to be wrong in a specific direction (semantic layer caveats). When the
+# final SQL computes one of them, the answer must say so. Detection is structural: a reference
+# to the cancelled-order column or a CANCELLED/REFUNDED filter.
+CAVEAT_TRIGGERS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
+    # caveat id: (columns, string literals)
+    "cancelled_orders_deleted": (frozenset({"cancelled_orders"}), frozenset({"CANCELLED", "REFUNDED"})),
+}
+
+
+def required_caveats(sql: str, dialect: str = "duckdb") -> list[str]:
+    """Semantic-layer caveat ids that an answer based on `sql` must state."""
+    try:
+        tree = sqlglot.parse_one(sql, read=dialect)
+    except ParseError:
+        return []
+    columns = {c.name.lower() for c in tree.find_all(exp.Column)}
+    literals = {lit.this.upper() for lit in tree.find_all(exp.Literal) if lit.is_string}
+    return [cid for cid, (cols, lits) in CAVEAT_TRIGGERS.items() if columns & cols or literals & lits]

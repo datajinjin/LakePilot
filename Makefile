@@ -1,4 +1,4 @@
-.PHONY: install data test lint eval-baselines
+.PHONY: install data test lint eval-baselines eval
 
 DATA := data/lakehouse.duckdb
 
@@ -18,3 +18,7 @@ eval-baselines: data
 	python -m eval.run --agent oracle
 	python -m eval.run --agent oracle_no_caveats
 	python -m eval.run --agent refuse_all
+
+# Needs OPENAI_API_KEY and OPENAI_MODEL (see .env.example). Costs money: 50 questions x a few model calls.
+eval: data
+	python -m eval.run --agent lakepilot --out eval/results/lakepilot.json

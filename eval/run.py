@@ -1,7 +1,8 @@
 """Run an agent over the evaluation set, grade it and write a result file.
 
     python -m eval.run --agent oracle
-    python -m eval.run --agent oracle --out eval/results/oracle.json
+    python -m eval.run --agent lakepilot --out eval/results/run.json   # needs OPENAI_API_KEY, OPENAI_MODEL
+    python -m eval.run --agent lakepilot --no-output-guard              # model only, no caveat guard
 """
 from __future__ import annotations
 
@@ -15,9 +16,11 @@ from pathlib import Path
 from eval import dataset
 from eval.baselines import BASELINES
 from eval.grader import Grade, grade
+from lakepilot.agent import LakePilotAgent
 from lakepilot.answer import Agent
 from lakepilot.backends import Backend, DuckDBBackend
 from lakepilot.guardrails import Policy
+from lakepilot.tracing import JsonlTraceSink
 
 
 def summarize(grades: list[Grade]) -> dict:
@@ -41,6 +44,25 @@ def summarize(grades: list[Grade]) -> dict:
     }
 
 
+def cost_summary(records: list[dict]) -> dict:
+    metas = [r["meta"] for r in records if r["meta"].get("llm_calls")]
+    if not metas:
+        return {}
+    costs = [m["cost_usd"] for m in metas]
+    n = len(metas)
+    return {
+        "avg_llm_calls": round(sum(m["llm_calls"] for m in metas) / n, 2),
+        "avg_tool_calls": round(sum(m["tool_calls"] for m in metas) / n, 2),
+        "blocked_sql_total": sum(m["blocked_sql"] for m in metas),
+        "failed_sql_total": sum(m["failed_sql"] for m in metas),
+        "avg_input_tokens": round(sum(m["input_tokens"] for m in metas) / n),
+        "avg_output_tokens": round(sum(m["output_tokens"] for m in metas) / n),
+        "total_cost_usd": round(sum(costs), 4) if all(c is not None for c in costs) else None,
+        "avg_elapsed_ms": round(sum(m["elapsed_ms"] for m in metas) / n),
+        "output_guard_added": sum(1 for m in metas if m.get("caveats_added")),
+    }
+
+
 def run(agent: Agent, backend: Backend, policy: Policy) -> dict:
     grades, records = [], []
     for q in dataset.questions():
@@ -51,16 +73,27 @@ def run(agent: Agent, backend: Backend, policy: Policy) -> dict:
         grades.append(g)
         records.append({**asdict(g), "question": q["question"], "answer": answer.text, "sql": answer.sql,
                         "elapsed_ms": round(elapsed_ms, 1), "meta": answer.meta})
-    return {"agent": agent.name, "as_of": dataset.as_of(), "summary": summarize(grades), "records": records}
+    summary = {**summarize(grades), **cost_summary(records)}
+    return {"agent": agent.name, "as_of": dataset.as_of(), "summary": summary, "records": records}
 
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    p.add_argument("--agent", choices=sorted(BASELINES), default="oracle")
+    p.add_argument("--agent", choices=sorted(BASELINES) + ["lakepilot"], default="oracle")
     p.add_argument("--data", type=Path, default=Path("data/lakehouse.duckdb"))
     p.add_argument("--out", type=Path)
+    p.add_argument("--traces", type=Path, default=Path("traces/eval.jsonl"))
+    p.add_argument("--no-output-guard", action="store_true")
     a = p.parse_args()
-    report = run(BASELINES[a.agent](), DuckDBBackend(a.data), Policy.default())
+    backend, policy = DuckDBBackend(a.data), Policy.default()
+    if a.agent == "lakepilot":
+        from lakepilot.llm import OpenAIClient
+
+        agent: Agent = LakePilotAgent(OpenAIClient(), backend, policy, trace_sink=JsonlTraceSink(a.traces),
+                                      output_guard=not a.no_output_guard)
+    else:
+        agent = BASELINES[a.agent]()
+    report = run(agent, backend, policy)
     print(json.dumps(report["summary"], ensure_ascii=False, indent=2))
     if a.out:
         a.out.parent.mkdir(parents=True, exist_ok=True)
