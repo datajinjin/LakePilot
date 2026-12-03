@@ -41,7 +41,8 @@ TOOL_SPECS: list[dict[str, Any]] = [
             "answer": {"type": "string", "description": "한국어 답변. 숫자, 기준 기간, 필요한 주의사항 포함"},
             "sql": {"type": "string", "description": (
                 "답변의 근거가 된 최종 SQL. 답변에 쓴 값만 돌려줘야 한다: 항목 하나(예: 카테고리 하나, 상품 하나)를 "
-                "물었으면 WHERE 로 그 항목만 남기고, 전체 목록을 돌려준 뒤 그중 하나를 골라 읽지 않는다. 거절이면 비움")},
+                "물었으면 WHERE 로 그 항목만 남기고, 전체 목록을 돌려준 뒤 그중 하나를 골라 읽지 않는다. "
+                "거절이면 비움")},
             "refused": {"type": "boolean"}},
             "required": ["answer", "refused"]}}},
 ]
