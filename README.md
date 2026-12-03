@@ -12,7 +12,7 @@
 | 샘플 레이크하우스 (DuckDB 파일 하나) | ✅ |
 | 지표 정의서 (commercelake에서 복사, 원본 커밋 고정) | ✅ |
 | 실행 백엔드 (DuckDB, 읽기 전용, 시간 제한) | ✅ |
-| 가드레일 | ⬜ |
+| SQL 가드레일 | ✅ |
 | 평가 세트와 채점기 | ⬜ |
 | 에이전트 루프, 실행 기록 | ⬜ |
 | MCP 서버 | ⬜ |
@@ -44,3 +44,23 @@ make test
 
 `semantic/`은 commercelake의 지표 정의서 복사본입니다. 원본 커밋은 `semantic/SOURCE.yaml`에 있습니다.
 지표 10개의 SQL이 샘플 레이크하우스에서 모두 실행되는지 테스트로 확인합니다.
+
+## SQL 가드레일
+
+모델이 만든 SQL은 실행 전에 `lakepilot/guardrails.py`가 **구문 트리(sqlglot)로** 검사합니다.
+문자열 검사가 아니라서 주석, 대소문자, 공백으로 숨길 수 없습니다.
+
+| 규칙 | 막는 것 |
+|---|---|
+| `single_statement` | `SELECT 1; DROP TABLE ...` 같은 여러 문장 |
+| `read_only` | INSERT, UPDATE, DELETE, DROP, CREATE, COPY, ATTACH, PRAGMA, SET, INSTALL, CALL. CTE 안에 숨긴 DELETE 포함 |
+| `table_not_allowed` | Gold 밖의 테이블(Silver, Bronze, information_schema), 서브쿼리·UNION·CTE 안에 숨긴 경우 포함 |
+| `table_function` | 파일을 읽는 테이블 함수(`read_csv`, `glob`), `range` 같은 생성 함수 |
+| `function_blocked` | 파일·설정·환경변수를 읽는 함수(`read_text`, `getenv`, `current_setting`) |
+| `pii_column` | 개인정보 컬럼(email, phone 등) |
+| 행 수 상한 | LIMIT이 없거나 상한보다 크면 상한으로 바꿔서 실행 |
+
+- 막힐 때는 위반 코드와 함께 **모델이 고칠 수 있는 설명**(허용 테이블 목록 등)을 돌려줍니다.
+- 공격 SQL 36개가 모두 막히고, 지표 SQL 10개와 정상 쿼리(CTE, JOIN, 윈도 함수, UNION)는 통과해 실제로 실행되는 것을
+  테스트로 확인합니다 (`tests/test_guardrails.py`).
+- 백엔드도 읽기 전용으로 연결되어 있어서, 가드레일을 통과한 쓰기가 있더라도 실행되지 않습니다 (이중 방어).
