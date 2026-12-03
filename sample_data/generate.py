@@ -64,7 +64,7 @@ def _money(value: float) -> Decimal:
     return Decimal(int(round(value, -2))).quantize(Decimal("0.01"))
 
 
-def generate(seed: int = 7, n_customers: int = 400, n_products: int = 120, orders_per_day: int = 80) -> Silver:
+def generate(seed: int = 7, n_customers: int = 1500, n_products: int = 120, orders_per_day: int = 80) -> Silver:
     rng = random.Random(seed)
     s = Silver()
     days = [START + timedelta(d) for d in range((END - START).days + 1)]
@@ -88,6 +88,11 @@ def generate(seed: int = 7, n_customers: int = 400, n_products: int = 120, order
         s.products.append((pid, f"SKU-{pid:05d}", f"{category} 상품 {pid}", category, current,
                            rng.random() > 0.05, False))
 
+    # Skewed purchase frequency: a few heavy buyers, many one-off or inactive customers.
+    shuffled = customer_ids[:]
+    rng.shuffle(shuffled)
+    weights = [1 / (rank + 1) ** 0.9 for rank in range(len(shuffled))]
+
     order_id = item_id = payment_id = 0
     true_cancelled: dict[str, int] = {}
     true_refunded: dict[str, Decimal] = {}
@@ -96,7 +101,7 @@ def generate(seed: int = 7, n_customers: int = 400, n_products: int = 120, order
         for _ in range(int(orders_per_day * (1.3 if weekend else 1.0) * rng.uniform(0.8, 1.2))):
             order_id += 1
             created = _ts(day, rng)
-            cid = rng.choice(customer_ids)
+            cid = rng.choices(shuffled, weights)[0]
             total = Decimal("0.00")
             items = []
             for pid in rng.sample(range(1, n_products + 1), rng.choice([1, 1, 1, 2, 2, 3, 4])):
