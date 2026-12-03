@@ -1,0 +1,3 @@
+repository: https://github.com/datajinjin/commercelake
+commit: 31542d2c76e75738cd8498c3b8551a7bce4b599d
+files: [semantic/tables.yaml, semantic/metrics.yaml]
