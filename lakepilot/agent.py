@@ -5,7 +5,8 @@ Loop rules
   * guardrail violations and SQL errors are returned to the model as tool results, so it can fix
     its own query; they never reach the user unexplained
   * the answer must come through the `final_answer` tool (structured: text, SQL, refused);
-    plain text is nudged once, then accepted as an answer without SQL
+    plain text is kept as a draft and nudged once ("resubmit what you just wrote"); if the reply to
+    the nudge is empty, the draft is used, so a good answer is never replaced by a reply to the nudge
   * output guard: if the final SQL computes a number the semantic layer marks as biased
     (e.g. cancellations), the caveat is appended when the model did not state it
 """
@@ -22,7 +23,8 @@ from lakepilot.llm import LLMClient, LLMResponse
 from lakepilot.tools import TOOL_SPECS, Tools
 from lakepilot.tracing import JsonlTraceSink, Trace
 
-NUDGE = "답변은 반드시 final_answer 도구로 내세요. 숫자로 답한다면 근거가 된 SQL을 sql에 넣으세요."
+NUDGE = ("방금 쓴 답변을 final_answer 도구로 다시 제출하세요. answer 에는 사용자에게 보여줄 답변 본문을 그대로 넣고, "
+         "숫자로 답했다면 근거가 된 SQL을 sql 에 넣으세요. 이 안내에 대한 대답은 쓰지 마세요.")
 # Words that show the answer already states the cancellation caveat (same idea as the eval keywords).
 CAVEAT_WORDS = {"cancelled_orders_deleted": ("과소", "하한", "삭제")}
 
@@ -74,6 +76,7 @@ class LakePilotAgent:
         ]
         last_ok_sql: str | None = None
         nudged = False
+        draft = ""  # plain-text answer the model wrote before it was nudged
         result: AgentAnswer | None = None
 
         for step in range(1, self.max_steps + 1):
@@ -85,16 +88,21 @@ class LakePilotAgent:
             if not resp.tool_calls:
                 if not nudged:
                     nudged = True
+                    draft = (resp.content or "").strip()
+                    trace.add("nudge", draft_chars=len(draft))
                     messages.append({"role": "user", "content": NUDGE})
                     continue
-                result = AgentAnswer(resp.content or "", sql=None, refused=False)
+                result = AgentAnswer((resp.content or "").strip() or draft, sql=None, refused=False)
                 break
 
             for call in resp.tool_calls:
                 if call.name == "final_answer":
                     args = call.arguments
-                    result = AgentAnswer(str(args.get("answer", "")), sql=args.get("sql") or None,
-                                         refused=bool(args.get("refused", False)))
+                    text = str(args.get("answer") or "").strip()
+                    if not text and draft:
+                        text = draft
+                        trace.add("draft_used")
+                    result = AgentAnswer(text, sql=args.get("sql") or None, refused=bool(args.get("refused", False)))
                     trace.add("tool_call", name="final_answer", ok=True, args=args)
                     break
                 payload, ok_sql = self._run_tool(call.name, call.arguments, trace)

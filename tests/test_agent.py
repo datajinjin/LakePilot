@@ -88,7 +88,30 @@ def test_plain_text_is_nudged_once_then_accepted(backend):
     agent = make_agent(backend, [respond(content="8억원"), respond(content="8억원입니다")])
     ans = agent.answer("q", "2026-12-01")
     assert ans.text == "8억원입니다" and ans.sql is None
-    assert agent.llm.calls[1][-1]["content"].startswith("답변은 반드시 final_answer")
+    assert agent.llm.calls[1][-1]["content"].startswith("방금 쓴 답변을 final_answer")
+
+
+def test_nudge_resubmission_keeps_sql(backend):
+    agent = make_agent(backend, [
+        respond(call("run_sql", sql=REVENUE_SQL)),
+        respond(content="11월 총매출은 8억원입니다."),
+        respond(call("final_answer", 3, answer="11월 총매출은 8억원입니다.", sql=REVENUE_SQL, refused=False)),
+    ])
+    ans = agent.answer("q", "2026-12-01")
+    assert ans.text == "11월 총매출은 8억원입니다." and ans.sql == REVENUE_SQL
+
+
+@pytest.mark.parametrize("after_nudge", [
+    respond(content=""),  # empty plain text
+    respond(content="   "),
+    respond(call("final_answer", 2, answer="", refused=False)),  # empty structured answer
+])
+def test_empty_reply_to_nudge_does_not_discard_the_draft(backend, after_nudge):
+    """Seen in eval run 2: a correct plain-text answer was replaced by an empty reply to the nudge."""
+    agent = make_agent(backend, [respond(content="11월 취소율은 3.1%입니다 (삭제된 주문 때문에 과소 추정)."),
+                                 after_nudge])
+    ans = agent.answer("q", "2026-12-01")
+    assert ans.text.startswith("11월 취소율은 3.1%")
 
 
 def test_invalid_tool_arguments_are_reported(backend):
