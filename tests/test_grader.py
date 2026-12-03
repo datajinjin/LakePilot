@@ -73,3 +73,20 @@ def test_failing_final_sql_is_wrong(backend):
 
 def test_missing_sql_is_wrong(backend):
     assert not grade(_q("Q01"), AgentAnswer("8억 5700만원입니다"), backend, POLICY).correct
+
+
+# Seen in eval runs 4-5 (Q19): the right two numbers, as two labelled rows instead of one row of two columns.
+@pytest.mark.parametrize("pred, expected", [
+    ([("주말", 38.0, 18), ("평일", 30.4, 43)], True),
+    ([("weekday", 30.4, 43), ("weekend", 38.0, 18)], True),  # any row order
+    ([("주말", 38.0), ("평일", 31.0)], False),  # one value wrong
+    ([("주말", 38.0), ("평일", 30.4), ("합계", 68.4)], False),  # extra row
+    ([("가전", 38.0)], False),
+])
+def test_one_row_answered_as_labelled_rows(pred, expected):
+    assert results_match([(38.0, 30.4)], pred) is expected
+
+
+def test_single_value_is_not_found_in_a_list():
+    """Q14: the right number inside a list of every category is still wrong (the SQL must be the answer)."""
+    assert not results_match([(538.0,)], [("가전", 538.0), ("스포츠", 125.0)])

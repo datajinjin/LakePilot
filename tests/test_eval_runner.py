@@ -1,4 +1,9 @@
-from eval.run import aggregate
+import json
+
+from eval.baselines import BASELINES
+from eval.regrade import regrade_file
+from eval.run import aggregate, run
+from lakepilot.guardrails import Policy
 
 
 def _report(acc, correct_by_q):
@@ -14,3 +19,12 @@ def test_aggregate_repeated_runs():
     assert agg["accuracy"] == {"mean": 0.9, "min": 0.8, "max": 1.0}
     assert agg["accuracy_by_kind"]["adhoc"]["mean"] == 0.9
     assert agg["always_wrong"] == ["Q2"] and agg["flaky"] == {"Q3": "2/3"}
+
+
+def test_regrade_matches_the_original_grading(backend, tmp_path):
+    """Re-grading stored records with an unchanged grader changes nothing."""
+    report = run(BASELINES["oracle"](), backend, Policy.default())
+    path = tmp_path / "r.json"
+    path.write_text(json.dumps(report, default=str), encoding="utf-8")
+    out = regrade_file(path, backend, Policy.default())
+    assert out["before"] == out["after"] == 1.0 and out["changed_questions"] == []
