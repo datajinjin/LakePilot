@@ -143,20 +143,51 @@ def check(sql: str, policy: Policy) -> GuardrailResult:
 
 # ---------------------------------------------------------------- output guard
 # Some numbers are known to be wrong in a specific direction (semantic layer caveats). When the
-# final SQL computes one of them, the answer must say so. Detection is structural: a reference
-# to the cancelled-order column or a CANCELLED/REFUNDED filter.
+# final SQL computes one of them, the answer must say so. Detection is structural (the SQL's AST),
+# never the wording of the question:
+#   cancelled_orders_deleted  the cancelled-order column, a CANCELLED/REFUNDED filter, or an order count/sum
+#                             over every status (fact_orders without a status/is_revenue filter,
+#                             daily_sales.orders): cancelled orders are deleted at the source, so these undercount
+#   gold_daily_snapshot       a date after the last built day, or CURRENT_DATE: that data is not in Gold yet
 CAVEAT_TRIGGERS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     # caveat id: (columns, string literals)
     "cancelled_orders_deleted": (frozenset({"cancelled_orders"}), frozenset({"CANCELLED", "REFUNDED"})),
 }
+STATUS_FILTER_COLUMNS = frozenset({"is_revenue", "status"})
+DATE_LITERAL = re.compile(r"^\d{4}-\d{2}-\d{2}")
 
 
-def required_caveats(sql: str, dialect: str = "duckdb") -> list[str]:
-    """Semantic-layer caveat ids that an answer based on `sql` must state."""
+def _counts_every_status(tree: exp.Expression, tables: set[str], columns: set[str]) -> bool:
+    if "daily_sales" in tables and "orders" in columns:
+        return True
+    has_aggregate = any(True for _ in tree.find_all(exp.Count, exp.Sum))
+    return "fact_orders" in tables and has_aggregate and not columns & STATUS_FILTER_COLUMNS
+
+
+def _reads_unbuilt_dates(tree: exp.Expression, literals: set[str], data_through: str | None) -> bool:
+    if data_through is None:
+        return False
+    if any(True for _ in tree.find_all(exp.CurrentDate, exp.CurrentTimestamp)):
+        return True
+    return any(DATE_LITERAL.match(v) and v[:10] > data_through for v in literals)
+
+
+def required_caveats(sql: str, dialect: str = "duckdb", data_through: str | None = None) -> list[str]:
+    """Semantic-layer caveat ids that an answer based on `sql` must state.
+
+    data_through: last day present in Gold (yyyy-mm-dd); enables the freshness check.
+    """
     try:
         tree = sqlglot.parse_one(sql, read=dialect)
     except ParseError:
         return []
     columns = {c.name.lower() for c in tree.find_all(exp.Column)}
-    literals = {lit.this.upper() for lit in tree.find_all(exp.Literal) if lit.is_string}
-    return [cid for cid, (cols, lits) in CAVEAT_TRIGGERS.items() if columns & cols or literals & lits]
+    tables = {t.name.lower() for t in tree.find_all(exp.Table)}
+    raw_literals = {lit.this for lit in tree.find_all(exp.Literal) if lit.is_string}
+    literals = {v.upper() for v in raw_literals}
+    found = [cid for cid, (cols, lits) in CAVEAT_TRIGGERS.items() if columns & cols or literals & lits]
+    if "cancelled_orders_deleted" not in found and _counts_every_status(tree, tables, columns):
+        found.append("cancelled_orders_deleted")
+    if _reads_unbuilt_dates(tree, raw_literals, data_through):
+        found.append("gold_daily_snapshot")
+    return found

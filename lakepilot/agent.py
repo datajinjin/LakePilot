@@ -67,8 +67,10 @@ class LakePilotAgent:
     name = "lakepilot"
 
     def __init__(self, llm: LLMClient, backend: Backend, policy: Policy, max_steps: int = 8,
-                 trace_sink: JsonlTraceSink | None = None, output_guard: bool = True):
+                 trace_sink: JsonlTraceSink | None = None, output_guard: bool = True,
+                 data_through: str | None = None):
         self.llm = llm
+        self.data_through = data_through or _last_built_day(backend)
         self.tools = Tools(backend, policy)
         self.max_steps = max_steps
         self.trace_sink = trace_sink
@@ -179,14 +181,34 @@ class LakePilotAgent:
         if not self.output_guard or result.refused or not result.sql:
             return result
         added = []
-        for cid in required_caveats(result.sql):
-            if not any(w in result.text for w in CAVEAT_WORDS.get(cid, ())):
+        for cid in required_caveats(result.sql, data_through=self.data_through):
+            if cid == "gold_daily_snapshot":
+                if self.data_through and not _mentions_day(result.text, self.data_through):
+                    result.text = (f"{result.text}\n\n※ 주의: Gold 에는 {self.data_through} 까지의 데이터만 "
+                                   f"반영되어 있습니다. {semantic.caveats()[cid].strip()}")
+                    added.append(cid)
+            elif not any(w in result.text for w in CAVEAT_WORDS.get(cid, ())):
                 result.text = f"{result.text}\n\n※ 주의: {semantic.caveats()[cid].strip()}"
                 added.append(cid)
         if added:
             result.meta["caveats_added"] = added
             trace.add("output_guard", caveats_added=added)
         return result
+
+
+def _last_built_day(backend: Backend) -> str | None:
+    """Last order date in Gold, i.e. how far the last daily build reaches (None if it cannot be read)."""
+    try:
+        rows = backend.query("SELECT CAST(MAX(order_date) AS VARCHAR) FROM lakehouse.gold.fact_orders", 1).rows
+    except Exception:  # noqa: BLE001 - the freshness check is optional
+        return None
+    return rows[0][0] if rows and rows[0][0] else None
+
+
+def _mentions_day(text: str, day: str) -> bool:
+    """True if the text names `day` (yyyy-mm-dd) as 2026-11-30, 11/30 or 11월 30일."""
+    _, m, d = day.split("-")
+    return any(form in text for form in (day, f"{int(m)}/{int(d)}", f"{int(m)}월 {int(d)}일"))
 
 
 def _assistant_message(resp: LLMResponse) -> dict[str, Any]:

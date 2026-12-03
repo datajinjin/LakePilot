@@ -142,6 +142,48 @@ def test_required_caveats_detection():
     assert required_caveats(REVENUE_SQL) == []
 
 
+@pytest.mark.parametrize("sql, expected", [
+    # every status counted -> deleted cancellations are missing (Q40)
+    ("SELECT COUNT(*) FROM lakehouse.gold.fact_orders WHERE order_date >= DATE '2026-10-01'",
+     ["cancelled_orders_deleted"]),
+    ("SELECT AVG(orders) FROM lakehouse.gold.daily_sales", ["cancelled_orders_deleted"]),
+    # filtered to a status or to revenue orders -> no caveat
+    ("SELECT COUNT(*) FROM lakehouse.gold.fact_orders WHERE is_revenue", []),
+    ("SELECT COUNT(*), SUM(total_amount) FROM lakehouse.gold.fact_orders WHERE status = 'PAID'", []),
+    ("SELECT customer_id, city FROM lakehouse.gold.dim_customer", []),
+    # dates after the last built day, or today -> freshness caveat (Q41)
+    ("SELECT SUM(total_amount) FROM lakehouse.gold.fact_orders WHERE is_revenue AND order_date = DATE '2026-12-01'",
+     ["gold_daily_snapshot"]),
+    ("SELECT SUM(total_amount) FROM lakehouse.gold.fact_orders WHERE is_revenue AND order_date = CURRENT_DATE",
+     ["gold_daily_snapshot"]),
+    ("SELECT SUM(total_amount) FROM lakehouse.gold.fact_orders WHERE is_revenue AND order_date = '2026-11-30'", []),
+])
+def test_structural_caveat_rules(sql, expected):
+    assert required_caveats(sql, data_through="2026-11-30") == expected
+
+
+def test_freshness_check_needs_the_last_built_day():
+    assert required_caveats("SELECT 1 FROM lakehouse.gold.fact_orders WHERE order_date = CURRENT_DATE "
+                            "AND is_revenue") == []
+
+
+TODAY_SQL = ("SELECT SUM(total_amount) FROM lakehouse.gold.fact_orders "
+             "WHERE is_revenue AND order_date = DATE '2026-12-01'")
+
+
+@pytest.mark.parametrize("text, expect_added", [
+    ("오늘 매출은 0원입니다.", True),
+    ("오늘 매출은 아직 반영되지 않았을 수 있습니다.", True),  # vague: the built-through day is still missing
+    ("Gold 는 11월 30일까지만 빌드되어 오늘 매출은 아직 없습니다.", False),
+])
+def test_freshness_guard_states_the_last_built_day(backend, text, expect_added):
+    agent = make_agent(backend, [respond(call("final_answer", answer=text, sql=TODAY_SQL, refused=False))])
+    assert agent.data_through == "2026-11-30"  # read from the backend
+    ans = agent.answer("오늘 매출은?", "2026-12-01")
+    assert ("2026-11-30 까지" in ans.text) is expect_added
+    assert (ans.meta.get("caveats_added") == ["gold_daily_snapshot"]) is expect_added
+
+
 @pytest.mark.parametrize("guard, text, expect_added", [
     (True, "취소 주문은 100건입니다.", True),
     (True, "삭제된 주문이 빠져 과소 추정된 100건입니다.", False),  # already stated
@@ -230,7 +272,8 @@ def _gold_script():
     return script
 
 
-@pytest.mark.parametrize("guard, trap_accuracy", [(True, 4 / 7), (False, 0.0)])
+# With the guard, every trap except Q42 (category history, not detectable from SQL) gets its caveat.
+@pytest.mark.parametrize("guard, trap_accuracy", [(True, 6 / 7), (False, 0.0)])
 def test_full_eval_through_the_agent_loop(backend, guard, trap_accuracy):
     agent = LakePilotAgent(ScriptedLLM(_gold_script()), backend, POLICY, output_guard=guard)
     summary = run(agent, backend, POLICY)["summary"]
