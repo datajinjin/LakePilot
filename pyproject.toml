@@ -1,0 +1,30 @@
+[project]
+name = "lakepilot"
+version = "0.1.0"
+description = "Data platform agent: natural-language questions to guarded SQL, with evaluation"
+requires-python = ">=3.11"
+dependencies = [
+    "duckdb==2.0.1",
+    "pyyaml==6.0.1",
+    "sqlglot==30.37.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest==8.2.2", "ruff==0.5.5"]
+
+[tool.setuptools.packages.find]
+include = ["lakepilot*", "sample_data*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["lakepilot", "sample_data", "tests"]

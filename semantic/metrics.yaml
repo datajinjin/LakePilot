@@ -1,0 +1,157 @@
+# 비즈니스 지표 정의 (Trino SQL 기준)
+#
+# 각 지표는 "어느 테이블의 어떤 컬럼을 어떻게 계산하는가"를 한 곳에 고정한다.
+# - sql: 기간 필터가 들어갈 자리는 {start_date}, {end_date} (포함 구간, DATE 리터럴)
+# - reliability: high | medium | low. low 는 결과를 그대로 보고하면 안 되는 지표
+# - caveats: 아래 caveats 섹션의 id
+#
+# tests/unit/test_semantic_layer.py 가 테이블·컬럼 존재, 매출 정의 일치, PII 미사용을 검사한다.
+
+metrics:
+  gross_revenue:
+    label: 총매출
+    description: 매출 인정 상태(PAID, SHIPPED, COMPLETED) 주문의 total_amount 합계. 취소·환불된 주문은 CANCELLED 상태가 되어 빠진다.
+    unit: KRW
+    table: fact_orders
+    columns: [total_amount, is_revenue, order_date]
+    sql: |
+      SELECT SUM(total_amount) AS gross_revenue
+      FROM lakehouse.gold.fact_orders
+      WHERE is_revenue AND order_date BETWEEN {start_date} AND {end_date}
+    reliability: high
+    caveats: [gold_daily_snapshot]
+
+  revenue_orders:
+    label: 매출 인정 주문 수
+    description: 매출 인정 상태의 주문 건수.
+    unit: count
+    table: fact_orders
+    columns: [is_revenue, order_date]
+    sql: |
+      SELECT COUNT(*) AS revenue_orders
+      FROM lakehouse.gold.fact_orders
+      WHERE is_revenue AND order_date BETWEEN {start_date} AND {end_date}
+    reliability: high
+    caveats: [gold_daily_snapshot]
+
+  avg_order_value:
+    label: 객단가 (AOV)
+    description: 총매출 / 매출 인정 주문 수.
+    unit: KRW
+    table: fact_orders
+    columns: [total_amount, is_revenue, order_date]
+    sql: |
+      SELECT CAST(SUM(total_amount) / NULLIF(COUNT(*), 0) AS DECIMAL(14, 2)) AS avg_order_value
+      FROM lakehouse.gold.fact_orders
+      WHERE is_revenue AND order_date BETWEEN {start_date} AND {end_date}
+    reliability: high
+    caveats: [gold_daily_snapshot]
+
+  category_revenue:
+    label: 카테고리별 매출
+    description: 매출 인정 주문 품목의 line_amount 합계를 카테고리별로 집계.
+    unit: KRW
+    table: fact_order_items
+    columns: [category, line_amount, is_revenue, order_date]
+    sql: |
+      SELECT category, SUM(line_amount) AS revenue
+      FROM lakehouse.gold.fact_order_items
+      WHERE is_revenue AND order_date BETWEEN {start_date} AND {end_date}
+      GROUP BY category
+      ORDER BY revenue DESC
+    reliability: medium
+    caveats: [items_vs_total, category_is_current, gold_daily_snapshot]
+
+  units_sold:
+    label: 판매 수량
+    description: 매출 인정 주문 품목의 수량 합계.
+    unit: count
+    table: fact_order_items
+    columns: [quantity, is_revenue, order_date]
+    sql: |
+      SELECT SUM(quantity) AS units_sold
+      FROM lakehouse.gold.fact_order_items
+      WHERE is_revenue AND order_date BETWEEN {start_date} AND {end_date}
+    reliability: high
+    caveats: [gold_daily_snapshot]
+
+  purchasing_customers:
+    label: 구매 고객 수
+    description: 기간 내 매출 인정 주문이 1건 이상 있는 고객 수.
+    unit: count
+    table: fact_orders
+    columns: [customer_id, is_revenue, order_date]
+    sql: |
+      SELECT COUNT(DISTINCT customer_id) AS purchasing_customers
+      FROM lakehouse.gold.fact_orders
+      WHERE is_revenue AND order_date BETWEEN {start_date} AND {end_date}
+    reliability: high
+    caveats: [gold_daily_snapshot]
+
+  repeat_customer_rate:
+    label: 재구매 고객 비율 (누적)
+    description: 매출 인정 주문이 2건 이상인 고객 / 1건 이상인 고객. 기간 필터 없이 전체 누적 기준.
+    unit: ratio
+    table: customer_order_metrics
+    columns: [revenue_orders]
+    sql: |
+      SELECT CAST(COUNT_IF(revenue_orders >= 2) AS DOUBLE) / NULLIF(COUNT_IF(revenue_orders >= 1), 0)
+             AS repeat_customer_rate
+      FROM lakehouse.gold.customer_order_metrics
+    reliability: high
+    caveats: [gold_daily_snapshot]
+
+  payment_success_rate:
+    label: 결제 성공률
+    description: 결제 시도 중 SUCCEEDED 비율. 환불된 결제(REFUNDED)는 성공 후 환불이므로 분모와 분자에 모두 포함.
+    unit: ratio
+    table: payment_metrics
+    columns: [status, payments, payment_date]
+    sql: |
+      SELECT CAST(SUM(CASE WHEN status IN ('SUCCEEDED', 'REFUNDED') THEN payments ELSE 0 END) AS DOUBLE)
+             / NULLIF(SUM(payments), 0) AS payment_success_rate
+      FROM lakehouse.gold.payment_metrics
+      WHERE payment_date BETWEEN {start_date} AND {end_date}
+    reliability: medium
+    caveats: [cancelled_orders_deleted, gold_daily_snapshot]
+
+  cancellation_rate:
+    label: 주문 취소율
+    description: 취소 주문 / 전체 주문. Gold 에서는 정확히 계산할 수 없다 (caveats 참고). 값을 보고할 때 반드시 과소 추정임을 함께 밝힌다.
+    unit: ratio
+    table: daily_sales
+    columns: [cancelled_orders, orders, order_date]
+    sql: |
+      SELECT CAST(SUM(cancelled_orders) AS DOUBLE) / NULLIF(SUM(orders), 0) AS cancellation_rate_lower_bound
+      FROM lakehouse.gold.daily_sales
+      WHERE order_date BETWEEN {start_date} AND {end_date}
+    reliability: low
+    caveats: [cancelled_orders_deleted, gold_daily_snapshot]
+
+  refunded_amount:
+    label: 환불 금액
+    description: REFUNDED 상태 결제의 금액 합계. 취소 주문이 삭제되면 결제도 함께 삭제되므로 과소 추정이다.
+    unit: KRW
+    table: payment_metrics
+    columns: [status, amount, payment_date]
+    sql: |
+      SELECT SUM(amount) AS refunded_amount_lower_bound
+      FROM lakehouse.gold.payment_metrics
+      WHERE status = 'REFUNDED' AND payment_date BETWEEN {start_date} AND {end_date}
+    reliability: low
+    caveats: [cancelled_orders_deleted, gold_daily_snapshot]
+
+caveats:
+  gold_daily_snapshot: >
+    Gold 는 daily_gold_build DAG(@daily)가 CREATE OR REPLACE 로 다시 만든다.
+    마지막 빌드 이후의 주문은 반영되지 않는다.
+  cancelled_orders_deleted: >
+    원천 시스템은 CANCELLED 주문을 나중에 DELETE 하고, 이때 order_items 와 payments 도 CASCADE 로 삭제된다.
+    Gold 는 삭제된 행을 제외하므로 취소 주문 수, 취소율, 환불 건수·금액은 "아직 삭제되지 않은 것"만 센다(과소 추정).
+    정확한 값은 Bronze 의 CDC 이력(lakehouse.bronze.cdc_events)이 있어야 계산할 수 있으며, Bronze 는 제한 구역이다.
+  items_vs_total: >
+    orders 와 order_items 는 다른 Kafka 토픽에서 오므로 잠시 어긋날 수 있다.
+    카테고리 매출 합계(line_amount 기준)는 총매출(total_amount 기준)과 정확히 같지 않을 수 있다
+    (DQ 규칙 order_total_matches_items, WARNING).
+  category_is_current: >
+    카테고리는 빌드 시점의 상품 카테고리다. 과거에 카테고리가 바뀐 상품은 과거 매출도 현재 카테고리로 집계된다.

@@ -1,0 +1,119 @@
+# Gold 테이블 카탈로그 (Trino: lakehouse.gold.<table>)
+#
+# 사람과 LLM 에이전트가 같은 정의를 보도록 Gold 테이블의 의미, grain, 컬럼, 주의사항을 기록한다.
+# 컬럼 목록은 spark/gold/build_gold.py 의 SELECT 결과와 일치해야 한다
+# (tests/unit/test_semantic_layer.py 가 검사).
+
+catalog: lakehouse
+schema: gold
+
+tables:
+  fact_orders:
+    description: 주문 1건당 1행. 삭제(DELETE)된 주문은 제외된다.
+    grain: order_id
+    partitioned_by: order_date
+    columns:
+      order_id: 주문 ID (PK)
+      customer_id: 주문한 고객 ID (dim_customer.customer_id)
+      order_date: 주문 생성일 (created_at 의 날짜)
+      status: 현재 주문 상태 (CREATED, PAID, SHIPPED, COMPLETED, CANCELLED)
+      total_amount: 주문 총액 (KRW)
+      currency: 통화 코드 (항상 KRW)
+      item_count: 주문 품목 수량 합계
+      items_amount: 주문 품목 금액 합계 (quantity * unit_price)
+      is_revenue: 매출 인정 여부. status 가 revenue_statuses 에 속하면 true
+      created_at: 주문 생성 시각
+      updated_at: 마지막 상태 변경 시각
+    revenue_statuses: [COMPLETED, PAID, SHIPPED]
+
+  fact_order_items:
+    description: 주문 품목(order line) 1건당 1행. 삭제된 주문의 품목은 제외된다.
+    grain: order_item_id
+    partitioned_by: order_date
+    columns:
+      order_item_id: 주문 품목 ID (PK)
+      order_id: 주문 ID (fact_orders.order_id)
+      product_id: 상품 ID (dim_product.product_id)
+      category: 상품 카테고리 (빌드 시점의 dim_product 기준)
+      order_date: 주문 생성일
+      order_status: 주문의 현재 상태
+      is_revenue: 주문의 매출 인정 여부
+      quantity: 수량
+      unit_price: 주문 당시 단가
+      line_amount: quantity * unit_price
+
+  dim_customer:
+    description: 고객 차원. 삭제된 고객도 is_deleted=true 로 남는다 (이때 city/region 은 NULL).
+    grain: customer_id
+    columns:
+      customer_id: 고객 ID (PK)
+      city: 도시
+      region: 지역
+      signup_date: 가입일
+      is_deleted: 원천에서 삭제된 고객 여부
+
+  dim_product:
+    description: 상품 차원. 현재 가격만 가진다 (가격 이력 없음).
+    grain: product_id
+    columns:
+      product_id: 상품 ID (PK)
+      sku: 상품 코드
+      name: 상품명
+      category: 카테고리
+      current_price: 현재 판매가 (주문 당시 가격은 fact_order_items.unit_price)
+      is_active: 판매 중 여부
+      is_deleted: 원천에서 삭제된 상품 여부
+
+  dim_date:
+    description: 날짜 차원. fact_orders 의 최소~최대 order_date 범위만 포함한다.
+    grain: date_key
+    columns:
+      date_key: 날짜
+      year: 연
+      month: 월
+      day: 일
+      day_of_week: 요일 번호 (1=일요일, 7=토요일)
+      is_weekend: 주말 여부
+
+  daily_sales:
+    description: 주문일별 매출 마트 (fact_orders 집계).
+    grain: order_date
+    columns:
+      order_date: 주문일
+      orders: 주문 수 (삭제되지 않은 모든 상태)
+      revenue_orders: 매출 인정 주문 수
+      gross_revenue: 매출 인정 주문의 total_amount 합계
+      cancelled_orders: 아직 삭제되지 않은 취소 주문 수 (caveats 참고)
+      avg_order_value: gross_revenue / revenue_orders
+
+  product_performance:
+    description: 상품별 누적 판매 실적 (매출 인정 주문만).
+    grain: product_id
+    columns:
+      product_id: 상품 ID
+      category: 카테고리
+      units_sold: 판매 수량
+      revenue: 품목 금액 합계 (line_amount)
+      orders: 해당 상품이 포함된 주문 수
+
+  customer_order_metrics:
+    description: 고객별 누적 주문 지표.
+    grain: customer_id
+    columns:
+      customer_id: 고객 ID
+      region: 지역
+      orders: 주문 수
+      revenue_orders: 매출 인정 주문 수
+      lifetime_value: 매출 인정 주문 total_amount 합계
+      first_order_date: 첫 주문일
+      last_order_date: 마지막 주문일
+
+  payment_metrics:
+    description: 결제일 x 카드사 x 결제 상태별 결제 집계. 삭제된 결제는 제외된다.
+    grain: [payment_date, card_brand, status]
+    columns:
+      payment_date: 결제 생성일
+      card_brand: 카드사
+      status: 결제 상태 (SUCCEEDED, FAILED, REFUNDED)
+      payments: 결제 건수
+      amount: 결제 금액 합계
