@@ -97,7 +97,7 @@ class LakePilotAgent:
         self.llm = llm
         self.metrics, self.full_schema, self.final_check = metrics, full_schema, final_check
         self.tool_specs = [t for t in TOOL_SPECS if metrics or t["function"]["name"] != "get_metric"]
-        self.data_through = data_through or _last_built_day(backend)
+        self.data_through = data_through or last_built_day(backend)
         self.tools = Tools(backend, policy)
         self.max_steps = max_steps
         self.trace_sink = trace_sink
@@ -277,7 +277,7 @@ def _final_answer_in_text(content: str | None) -> ToolCall | None:
     return ToolCall("call_text_answer", "final_answer", args, text)
 
 
-def _last_built_day(backend: Backend) -> str | None:
+def last_built_day(backend: Backend) -> str | None:
     """Last order date in Gold, i.e. how far the last daily build reaches (None if it cannot be read)."""
     try:
         rows = backend.query("SELECT CAST(MAX(order_date) AS VARCHAR) FROM lakehouse.gold.fact_orders", 1).rows

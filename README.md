@@ -3,7 +3,7 @@
 데이터 플랫폼에 자연어로 질문하면 SQL을 만들어 실행하고, 근거와 주의사항을 함께 답하는 AI 에이전트입니다.
 정확도·안전성·비용을 숫자로 측정하는 평가를 기능보다 먼저 만듭니다.
 
-> 🚧 1단계 구현 중입니다. 설계: [docs/design.md](docs/design.md)
+> 1단계 완료. 설계: [docs/design.md](docs/design.md) · 평가 기록: [docs/eval-log.md](docs/eval-log.md) · MCP: [docs/mcp.md](docs/mcp.md)
 
 ## 지금 동작하는 것
 
@@ -15,8 +15,8 @@
 | SQL 가드레일 | ✅ |
 | 평가 세트(50문항)와 채점기 | ✅ |
 | 에이전트 루프, 실행 기록 | ✅ |
-| 실제 모델 평가 | ✅ 1차 (gpt-5.4-mini, 86%) |
-| MCP 서버 | ⬜ |
+| 실제 모델 평가와 비교 실험 | ✅ gpt-5.4-mini, **97.3%** (3회 평균) |
+| MCP 서버 (같은 가드레일, 주의사항 전달, 감사 로그) | ✅ |
 
 ## 실행
 
@@ -103,6 +103,21 @@ make test
 \*\* 채점기 수정 후 저장된 답을 다시 채점한 값 (`python -m eval.regrade`, 모델 호출 없음).
 
 효과가 없어 되돌린 변경(프롬프트 문장 수정)과 찾은 버그(루프, 채점기)를 포함한 실행별 기록: [docs/eval-log.md](docs/eval-log.md)
+
+## MCP 서버
+
+같은 도구를 MCP로 열어 Claude Desktop 같은 다른 AI 클라이언트에서도 쓸 수 있습니다.
+
+```bash
+make mcp   # stdio 서버, 감사 로그 traces/mcp.jsonl
+```
+
+- 도구: `list_tables`, `describe_table`, `list_metrics`, `get_metric`, `run_sql` (모두 읽기 전용)
+- 가드레일은 서버에 있어서, 어떤 클라이언트·모델이든 같은 검사를 거칩니다.
+- `run_sql`은 결과와 함께 주의사항(삭제된 취소 주문, 데이터 신선도)을 돌려줍니다. 이 프로젝트의 프롬프트를 모르는 클라이언트도 경고를 받습니다.
+- 모든 호출을 감사 로그에 남깁니다.
+
+설정 예시와 설계 이유: [docs/mcp.md](docs/mcp.md)
 
 ## 에이전트
 
