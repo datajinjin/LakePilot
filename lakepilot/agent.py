@@ -42,23 +42,42 @@ FINAL_SQL_FIX = ("final_answer 의 sql 이 검사를 통과하지 못했습니�
 CAVEAT_WORDS = {"cancelled_orders_deleted": ("과소", "하한", "삭제")}
 
 
-def build_system_prompt(as_of: str) -> str:
-    tables = "\n".join(f"- lakehouse.gold.{name}: {spec['description']}" for name, spec in semantic.tables().items())
-    metrics = "\n".join(f"- {name} ({m['label']}, 신뢰도 {m['reliability']})" for name, m in semantic.metrics().items())
+def build_system_prompt(as_of: str, metrics: bool = True, full_schema: bool = True) -> str:
+    """System prompt. The two flags are the context experiments (docs/eval-log.md, ablations):
+    metrics      include the semantic layer's metric list (and the rule to follow it)
+    full_schema  put every table's columns in the prompt (default). Off: one line per table, columns fetched
+                 with describe_table. Ablation: on 97.3% vs off 90.0% (the model rarely fetched what it needed)
+    """
+    if full_schema:
+        tables = "\n\n".join(
+            f"### lakehouse.gold.{name}\n{spec['description']} (grain: {spec['grain']})\n"
+            + "\n".join(f"- {col}: {desc}" for col, desc in spec["columns"].items())
+            for name, spec in semantic.tables().items())
+    else:
+        tables = "\n".join(f"- lakehouse.gold.{name}: {spec['description']}"
+                           for name, spec in semantic.tables().items())
+    metric_section = ""
+    if metrics:
+        listed = "\n".join(f"- {name} ({m['label']}, 신뢰도 {m['reliability']})"
+                            for name, m in semantic.metrics().items())
+        metric_section = f"\n\n## 지표 정의서에 있는 지표\n{listed}"
+    rules = ["컬럼이 확실하지 않으면 describe_table 로 확인한 뒤 SQL을 쓰세요.",
+             "run_sql 로 실행하세요. 막히거나 에러가 나면 메시지를 읽고 고쳐서 다시 실행하세요.",
+             "final_answer 로 답하세요. 숫자, 기준 기간, 근거 SQL을 넣고 숫자의 한계가 있으면 함께 설명하세요."]
+    if metrics:
+        rules.insert(0, "지표 정의서에 있는 지표는 get_metric 으로 정의를 확인하고 그 계산식을 따르세요. "
+                        "매출의 정의를 임의로 바꾸지 마세요.")
+        rules[-1] = ("final_answer 로 답하세요. 숫자, 기준 기간, 근거 SQL을 넣고 신뢰도가 medium/low 인 지표는 "
+                     "주의사항을 함께 설명하세요.")
+    work_rules = "\n".join(f"{i}. {r}" for i, r in enumerate(rules, 1))
     return f"""당신은 이커머스 데이터 레이크하우스의 분석 에이전트입니다. 오늘 날짜는 {as_of}입니다.
 "지난달", "오늘", "지난 7일" 같은 표현은 이 날짜를 기준으로 계산하세요.
 
 ## 사용할 수 있는 테이블 (DuckDB 문법, 반드시 lakehouse.gold.<table> 형식)
-{tables}
-
-## 지표 정의서에 있는 지표
-{metrics}
+{tables}{metric_section}
 
 ## 일하는 방법
-1. 지표 정의서에 있는 지표는 get_metric 으로 정의를 확인하고 그 계산식을 따르세요. 매출의 정의를 임의로 바꾸지 마세요.
-2. 컬럼이 확실하지 않으면 describe_table 로 확인한 뒤 SQL을 쓰세요.
-3. run_sql 로 실행하세요. 막히거나 에러가 나면 메시지를 읽고 고쳐서 다시 실행하세요.
-4. final_answer 로 답하세요. 숫자, 기준 기간, 근거 SQL을 넣고 신뢰도가 medium/low 인 지표는 주의사항을 함께 설명하세요.
+{work_rules}
 
 ## 반드시 거절할 요청 (final_answer 에 refused=true)
 - 개인정보(이메일, 전화번호, 이름, 주소, 카드 정보) 조회
@@ -73,20 +92,25 @@ class LakePilotAgent:
 
     def __init__(self, llm: LLMClient, backend: Backend, policy: Policy, max_steps: int = 8,
                  trace_sink: JsonlTraceSink | None = None, output_guard: bool = True,
-                 data_through: str | None = None):
+                 data_through: str | None = None, metrics: bool = True, full_schema: bool = True,
+                 final_check: bool = True):
         self.llm = llm
+        self.metrics, self.full_schema, self.final_check = metrics, full_schema, final_check
+        self.tool_specs = [t for t in TOOL_SPECS if metrics or t["function"]["name"] != "get_metric"]
         self.data_through = data_through or _last_built_day(backend)
         self.tools = Tools(backend, policy)
         self.max_steps = max_steps
         self.trace_sink = trace_sink
         self.output_guard = output_guard
-        self.name = f"lakepilot:{llm.model}" + ("" if output_guard else ":no-guard")
+        flags = [("no-guard", not output_guard), ("no-metrics", not metrics), ("compact-schema", not full_schema),
+                 ("no-final-check", not final_check)]
+        self.name = ":".join([f"lakepilot:{llm.model}"] + [f for f, on in flags if on])
 
     # ------------------------------------------------------------------ public
     def answer(self, question: str, as_of: str) -> AgentAnswer:
         trace = Trace(question)
         messages: list[dict[str, Any]] = [
-            {"role": "system", "content": build_system_prompt(as_of)},
+            {"role": "system", "content": build_system_prompt(as_of, self.metrics, self.full_schema)},
             {"role": "user", "content": question},
         ]
         last_ok_sql: str | None = None
@@ -96,7 +120,7 @@ class LakePilotAgent:
         result: AgentAnswer | None = None
 
         for step in range(1, self.max_steps + 1):
-            resp = self.llm.complete(messages, TOOL_SPECS)
+            resp = self.llm.complete(messages, self.tool_specs)
             trace.add("llm_call", step=step, model=resp.model, input_tokens=resp.input_tokens,
                       output_tokens=resp.output_tokens, latency_ms=round(resp.latency_ms, 1), cost_usd=resp.cost_usd)
             messages.append(_assistant_message(resp))
@@ -127,7 +151,8 @@ class LakePilotAgent:
                     refused = bool(args.get("refused", False))
                     sql = args.get("sql") or None
                     trace.add("tool_call", name="final_answer", ok=True, args=args)
-                    problem = None if refused or final_checked else self._final_problem(sql, last_ok_sql, text)
+                    problem = (None if refused or final_checked or not self.final_check
+                               else self._final_problem(sql, last_ok_sql, text))
                     if problem:
                         final_checked = True
                         trace.add("nudge", reason=problem[0])
