@@ -8,7 +8,8 @@ Loop rules
     plain text is kept as a draft and nudged once ("resubmit what you just wrote"); if the reply to
     the nudge is empty, the draft is used, so a good answer is never replaced by a reply to the nudge
   * final answer check: a non-refused answer is sent back once, with the reason, when its `sql` is
-    empty after a query succeeded, is blocked by the guardrails (e.g. two statements) or fails to run.
+    empty after a query succeeded, is blocked by the guardrails (e.g. two statements), fails to run, or
+    returns many rows while the answer quotes only one of them (one category read off a list).
     The grader re-runs that SQL, so an answer whose SQL cannot run is unverifiable
   * output guard: if the final SQL computes a number the semantic layer marks as biased
     (e.g. cancellations), the caveat is appended when the model did not state it
@@ -16,6 +17,7 @@ Loop rules
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 from lakepilot import semantic
@@ -30,6 +32,9 @@ NUDGE = ("방금 쓴 답변을 final_answer 도구로 다시 제출하세요. an
          "숫자로 답했다면 근거가 된 SQL을 sql 에 넣으세요. 이 안내에 대한 대답은 쓰지 마세요.")
 SQL_NUDGE = ("sql 이 비어 있습니다. 답변의 숫자를 만든 SQL(이미 실행에 성공한 것)을 sql 에 넣어 final_answer 를 "
              "다시 내세요. 답변 내용은 바꾸지 않아도 됩니다.")
+ONE_OF_MANY_ROWS = ("final_answer 의 sql 결과는 {n}행인데, 답변에는 그중 한 행의 값만 나옵니다. "
+                    "질문이 그 한 항목만 묻는다면 WHERE 로 그 항목만 남긴 SQL 로 final_answer 를 다시 내세요. "
+                    "여러 행 모두가 답이라면 sql 을 그대로 두고 다시 내세요.")
 FINAL_SQL_FIX = ("final_answer 의 sql 이 검사를 통과하지 못했습니다: {reason}\n"
                  "sql 은 실행 가능한 SELECT 문 하나여야 합니다. 여러 기간·값을 비교한다면 UNION ALL 이나 조건부 집계"
                  "(SUM(CASE WHEN ...))로 한 문장에 담아 final_answer 를 다시 내세요.")
@@ -122,7 +127,7 @@ class LakePilotAgent:
                     refused = bool(args.get("refused", False))
                     sql = args.get("sql") or None
                     trace.add("tool_call", name="final_answer", ok=True, args=args)
-                    problem = None if refused or final_checked else self._final_problem(sql, last_ok_sql)
+                    problem = None if refused or final_checked else self._final_problem(sql, last_ok_sql, text)
                     if problem:
                         final_checked = True
                         trace.add("nudge", reason=problem[0])
@@ -172,12 +177,16 @@ class LakePilotAgent:
         trace.add("tool_call", name=name, ok="error" not in payload, args=args)
         return payload, None
 
-    def _final_problem(self, sql: str | None, last_ok_sql: str | None) -> tuple[str, str] | None:
-        """(reason code, message for the model) if the final SQL is missing, blocked or does not run."""
+    def _final_problem(self, sql: str | None, last_ok_sql: str | None, answer_text: str = "") -> tuple[str, str] | None:
+        """(reason code, message for the model) if the final SQL is missing, blocked or does not run, or returns
+        many rows while the answer quotes only one of them (one value read off a list, e.g. one category)."""
         if not sql:
             return ("missing_sql", SQL_NUDGE) if last_ok_sql else None
         r = self.tools.run_sql(sql)
         if r.ok:
+            rows = r.payload["rows"]
+            if r.payload["row_count"] > 1 and _rows_quoted(rows, answer_text) == 1:
+                return "one_of_many_rows", ONE_OF_MANY_ROWS.format(n=r.payload["row_count"])
             return None
         if r.blocked:
             return "final_sql_blocked", FINAL_SQL_FIX.format(reason=r.payload["violations"])
@@ -200,6 +209,28 @@ class LakePilotAgent:
             result.meta["caveats_added"] = added
             trace.add("output_guard", caveats_added=added)
         return result
+
+
+_NUMBER = re.compile(r"\d[\d,]*(?:\.\d+)?")
+
+
+def _rows_quoted(rows: list[list[Any]], text: str) -> int:
+    """How many result rows have a numeric value (|v| >= 100, so counts and ranks are ignored) quoted in the text.
+
+    Tolerates rounding and thousands separators: 538990900 matches "538,990,900원".
+    """
+    numbers = set()
+    for m in _NUMBER.findall(text):
+        try:
+            numbers.add(float(m.replace(",", "")))
+        except ValueError:
+            continue
+    hit = 0
+    for row in rows:
+        values = [float(v) for v in row if isinstance(v, int | float) and not isinstance(v, bool) and abs(v) >= 100]
+        if any(abs(v - n) <= max(0.51, abs(v) * 0.0005) for v in values for n in numbers):
+            hit += 1
+    return hit
 
 
 def _final_answer_in_text(content: str | None) -> ToolCall | None:
