@@ -452,3 +452,29 @@ def test_list_kept_when_the_model_resubmits_it(backend):
 def test_rows_quoted(text, expected):
     from lakepilot.agent import _rows_quoted
     assert _rows_quoted([["가전", 538990900.0, 3], ["스포츠", 125818700.0, 2]], text) == expected
+
+
+# ---------------------------------------------------------------- ablation switches (context experiments)
+def test_without_metrics_the_prompt_and_tools_drop_the_semantic_layer(backend):
+    agent = make_agent(backend, [respond(call("final_answer", answer="x", refused=True))], metrics=False)
+    agent.answer("q", "2026-12-01")
+    system = agent.llm.calls[0][0]["content"]
+    assert "get_metric" not in system and "cancellation_rate" not in system and "lakehouse.gold.fact_orders" in system
+    assert "get_metric" not in {t["function"]["name"] for t in agent.tool_specs}
+    assert agent.name.endswith(":no-metrics")
+
+
+def test_full_schema_puts_every_column_in_the_prompt(backend):
+    agent = make_agent(backend, [respond(call("final_answer", answer="x", refused=True))], full_schema=True)
+    agent.answer("q", "2026-12-01")
+    system = agent.llm.calls[0][0]["content"]
+    assert "- is_revenue:" in system and "- first_order_date:" in system and "get_metric" in system
+
+
+def test_final_check_can_be_switched_off(backend):
+    agent = make_agent(backend, [
+        respond(call("run_sql", sql=REVENUE_SQL)),
+        respond(call("final_answer", 2, answer="8억원", refused=False)),  # no sql: normally sent back
+    ], final_check=False)
+    ans = agent.answer("q", "2026-12-01")
+    assert ans.sql is None and ans.meta["llm_calls"] == 2 and agent.name.endswith(":no-final-check")

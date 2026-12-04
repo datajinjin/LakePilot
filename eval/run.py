@@ -4,6 +4,8 @@
     python -m eval.run --agent lakepilot --out eval/results/run.json   # needs OPENAI_API_KEY, OPENAI_MODEL
     python -m eval.run --agent lakepilot --no-output-guard              # model only, no caveat guard
     python -m eval.run --agent lakepilot --repeat 3 --out r.json        # 3 runs: mean, range, flaky questions
+    python -m eval.run --agent lakepilot --repeat 3 --no-metrics ...    # ablations: also --full-schema,
+                                                                        # --no-final-check, --no-output-guard
 
 Model answers vary between runs even at temperature 0, so compare setups with --repeat, not single runs.
 """
@@ -109,6 +111,9 @@ def main() -> None:
     p.add_argument("--out", type=Path)
     p.add_argument("--traces", type=Path, default=Path("traces/eval.jsonl"))
     p.add_argument("--no-output-guard", action="store_true")
+    p.add_argument("--no-metrics", action="store_true", help="ablation: no metric list, no get_metric tool")
+    p.add_argument("--full-schema", action="store_true", help="ablation: every table's columns in the prompt")
+    p.add_argument("--no-final-check", action="store_true", help="ablation: accept the final answer unchecked")
     p.add_argument("--repeat", type=int, default=1, help="run the whole set this many times")
     a = p.parse_args()
     backend, policy = DuckDBBackend(a.data), Policy.default()
@@ -116,7 +121,8 @@ def main() -> None:
         from lakepilot.llm import OpenAIClient
 
         agent: Agent = LakePilotAgent(OpenAIClient(), backend, policy, trace_sink=JsonlTraceSink(a.traces),
-                                      output_guard=not a.no_output_guard)
+                                      output_guard=not a.no_output_guard, metrics=not a.no_metrics,
+                                      full_schema=a.full_schema, final_check=not a.no_final_check)
     else:
         agent = BASELINES[a.agent]()
     reports = []
