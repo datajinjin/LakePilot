@@ -464,11 +464,15 @@ def test_without_metrics_the_prompt_and_tools_drop_the_semantic_layer(backend):
     assert agent.name.endswith(":no-metrics")
 
 
-def test_full_schema_puts_every_column_in_the_prompt(backend):
-    agent = make_agent(backend, [respond(call("final_answer", answer="x", refused=True))], full_schema=True)
-    agent.answer("q", "2026-12-01")
-    system = agent.llm.calls[0][0]["content"]
-    assert "- is_revenue:" in system and "- first_order_date:" in system and "get_metric" in system
+def test_full_schema_is_the_default_and_compact_lists_tables_only(backend):
+    full = make_agent(backend, [respond(call("final_answer", answer="x", refused=True))])
+    compact = make_agent(backend, [respond(call("final_answer", answer="x", refused=True))], full_schema=False)
+    full.answer("q", "2026-12-01")
+    compact.answer("q", "2026-12-01")
+    full_prompt, compact_prompt = full.llm.calls[0][0]["content"], compact.llm.calls[0][0]["content"]
+    assert "- is_revenue:" in full_prompt and "- first_order_date:" in full_prompt
+    assert "- is_revenue:" not in compact_prompt and "lakehouse.gold.fact_orders" in compact_prompt
+    assert full.name == "lakepilot:scripted" and compact.name.endswith(":compact-schema")
 
 
 def test_final_check_can_be_switched_off(backend):

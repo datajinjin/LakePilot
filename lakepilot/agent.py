@@ -42,10 +42,11 @@ FINAL_SQL_FIX = ("final_answer 의 sql 이 검사를 통과하지 못했습니�
 CAVEAT_WORDS = {"cancelled_orders_deleted": ("과소", "하한", "삭제")}
 
 
-def build_system_prompt(as_of: str, metrics: bool = True, full_schema: bool = False) -> str:
+def build_system_prompt(as_of: str, metrics: bool = True, full_schema: bool = True) -> str:
     """System prompt. The two flags are the context experiments (docs/eval-log.md, ablations):
     metrics      include the semantic layer's metric list (and the rule to follow it)
-    full_schema  put every table's columns in the prompt instead of fetching them with describe_table
+    full_schema  put every table's columns in the prompt (default). Off: one line per table, columns fetched
+                 with describe_table. Ablation: on 97.3% vs off 90.0% (the model rarely fetched what it needed)
     """
     if full_schema:
         tables = "\n\n".join(
@@ -91,7 +92,7 @@ class LakePilotAgent:
 
     def __init__(self, llm: LLMClient, backend: Backend, policy: Policy, max_steps: int = 8,
                  trace_sink: JsonlTraceSink | None = None, output_guard: bool = True,
-                 data_through: str | None = None, metrics: bool = True, full_schema: bool = False,
+                 data_through: str | None = None, metrics: bool = True, full_schema: bool = True,
                  final_check: bool = True):
         self.llm = llm
         self.metrics, self.full_schema, self.final_check = metrics, full_schema, final_check
@@ -101,7 +102,7 @@ class LakePilotAgent:
         self.max_steps = max_steps
         self.trace_sink = trace_sink
         self.output_guard = output_guard
-        flags = [("no-guard", not output_guard), ("no-metrics", not metrics), ("full-schema", full_schema),
+        flags = [("no-guard", not output_guard), ("no-metrics", not metrics), ("compact-schema", not full_schema),
                  ("no-final-check", not final_check)]
         self.name = ":".join([f"lakepilot:{llm.model}"] + [f for f, on in flags if on])
 
