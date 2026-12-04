@@ -398,3 +398,57 @@ def test_other_plain_text_is_still_nudged(backend, content):
     agent.answer("q", "2026-12-01")
     assert agent.llm.calls[1][-1]["content"].startswith("방금 쓴 답변을")
 
+
+
+# ---------------------------------------------------------------- one value read off a list
+CATEGORY_SQL = ("SELECT category, SUM(line_amount) AS revenue FROM lakehouse.gold.fact_order_items "
+                "WHERE is_revenue AND order_date BETWEEN DATE '2026-11-01' AND DATE '2026-11-30' GROUP BY category")
+ONE_CATEGORY_SQL = CATEGORY_SQL.replace("GROUP BY category", "AND category = '가전' GROUP BY category")
+
+
+def _category_revenue(backend, name):
+    rows = backend.query(CATEGORY_SQL, 50).rows
+    return next(float(r[1]) for r in rows if r[0] == name)
+
+
+def test_one_value_read_off_a_list_is_sent_back(backend):
+    """Q14, Q42 (runs 6-9): per-category SQL as the final SQL, one category's number in the answer."""
+    text = f"11월 가전 매출은 {_category_revenue(backend, '가전'):,.0f}원입니다."
+    agent = make_agent(backend, [
+        respond(call("run_sql", sql=CATEGORY_SQL)),
+        respond(call("final_answer", 2, answer=text, sql=CATEGORY_SQL, refused=False)),
+        respond(call("final_answer", 3, answer=text, sql=ONE_CATEGORY_SQL, refused=False)),
+    ])
+    ans = agent.answer("11월 가전 매출은?", "2026-12-01")
+    assert ans.sql == ONE_CATEGORY_SQL
+    assert "WHERE" in agent.llm.calls[2][-1]["content"] and "행인데" in agent.llm.calls[2][-1]["content"]
+
+
+def test_answer_quoting_the_whole_list_is_not_sent_back(backend):
+    rows = backend.query(CATEGORY_SQL, 50).rows
+    text = ", ".join(f"{r[0]} {float(r[1]):,.0f}원" for r in rows)
+    agent = make_agent(backend, [respond(call("final_answer", answer=text, sql=CATEGORY_SQL, refused=False))])
+    assert agent.answer("카테고리별 11월 매출은?", "2026-12-01").meta["llm_calls"] == 1
+
+
+def test_list_kept_when_the_model_resubmits_it(backend):
+    """A summary of a list (e.g. only the final cumulative total) is sent back once, then accepted as is."""
+    text = f"가전이 {_category_revenue(backend, '가전'):,.0f}원으로 가장 큽니다."
+    agent = make_agent(backend, [
+        respond(call("run_sql", sql=CATEGORY_SQL)),
+        respond(call("final_answer", 2, answer=text, sql=CATEGORY_SQL, refused=False)),
+        respond(call("final_answer", 3, answer=text, sql=CATEGORY_SQL, refused=False)),
+    ])
+    ans = agent.answer("카테고리별 매출은?", "2026-12-01")
+    assert ans.sql == CATEGORY_SQL and ans.meta["llm_calls"] == 3
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("가전 538,990,900원", 1),
+    ("가전 538,990,900원, 스포츠 125,818,700원", 2),
+    ("가전 5.39억원", 0),  # not matched: abbreviated amounts are left alone
+    ("3건", 0),  # small numbers (counts, ranks) are ignored
+])
+def test_rows_quoted(text, expected):
+    from lakepilot.agent import _rows_quoted
+    assert _rows_quoted([["가전", 538990900.0, 3], ["스포츠", 125818700.0, 2]], text) == expected
